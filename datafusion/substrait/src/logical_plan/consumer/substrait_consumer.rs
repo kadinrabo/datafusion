@@ -64,7 +64,7 @@ pub struct ExtensionTableContext<'a> {
 }
 
 impl<'a> ExtensionTableContext<'a> {
-    pub(crate) fn new(
+    pub fn new(
         extension_table: &'a proto::read_rel::ExtensionTable,
         base_schema: &'a DFSchema,
         best_effort_filter: Option<&'a Expression>,
@@ -76,6 +76,24 @@ impl<'a> ExtensionTableContext<'a> {
             best_effort_filter,
             advanced_extension,
         }
+    }
+}
+
+/// The result of resolving a Substrait `ExtensionTable` read into a base plan.
+///
+/// Returned by [`SubstraitConsumer::resolve_extension_table`]. Wrapping the plan rather
+/// than returning a bare [`LogicalPlan`] lets this type gain fields later (for example, to
+/// let a source report that it already applied the filter or projection) without a breaking
+/// change. Construct it with `plan.into()`.
+#[non_exhaustive]
+pub struct ResolvedExtensionTable {
+    /// The base plan produced for the extension table.
+    pub plan: LogicalPlan,
+}
+
+impl From<LogicalPlan> for ResolvedExtensionTable {
+    fn from(plan: LogicalPlan) -> Self {
+        Self { plan }
     }
 }
 
@@ -479,20 +497,22 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
     // are fully up to users to specify.
     // The following methods allow users to customize the consumer behaviour
 
-    /// Resolve this extension table as a base plan.
+    /// Resolve this extension table into a base plan.
     ///
-    /// Implementations should not apply the `ReadRel` filter, projection, or
-    /// common emit mapping. Those fields are applied by the generic relation
-    /// consumer after this hook returns.
-    /// Implementations are responsible for interpreting the best-effort filter
-    /// and advanced extension fields if they are relevant.
+    /// Return the base plan wrapped in [`ResolvedExtensionTable`] (use `plan.into()`).
+    /// Implementations should not apply the `ReadRel` filter, projection, or common emit
+    /// mapping: the generic relation consumer applies those after this hook returns. In
+    /// particular the correctness `ReadRel.filter` is intentionally not exposed here, so a
+    /// resolver cannot double-apply it. [`ExtensionTableContext::best_effort_filter`] is an
+    /// optional hint a resolver may use for pruning and may also ignore.
+    ///
     /// The returned plan may include extra fields whose names do not duplicate
     /// `base_schema` fields, but every `base_schema` field must be present with
     /// a compatible type.
     async fn resolve_extension_table(
         &self,
         context: ExtensionTableContext<'_>,
-    ) -> datafusion::common::Result<LogicalPlan> {
+    ) -> datafusion::common::Result<ResolvedExtensionTable> {
         if let Some(detail) = context.extension_table.detail.as_ref() {
             return substrait_err!(
                 "Missing handler for ExtensionTable: {}",

@@ -20,7 +20,9 @@ use crate::logical_plan::consumer::from_substrait_named_struct;
 use crate::logical_plan::consumer::utils::{
     ensure_field_compatibility, ensure_schema_compatibility, rename_expressions,
 };
-use crate::logical_plan::consumer::{ExtensionTableContext, SubstraitConsumer};
+use crate::logical_plan::consumer::{
+    ExtensionTableContext, ResolvedExtensionTable, SubstraitConsumer,
+};
 use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::common::{
     Column, DFSchema, DFSchemaRef, TableReference, not_impl_err, plan_datafusion_err,
@@ -261,7 +263,7 @@ pub async fn from_read_rel(
             .await
         }
         Some(ReadType::ExtensionTable(extension_table)) => {
-            let plan = consumer
+            let ResolvedExtensionTable { plan } = consumer
                 .resolve_extension_table(ExtensionTableContext::new(
                     extension_table,
                     &substrait_schema,
@@ -838,6 +840,7 @@ mod tests {
         called: AtomicBool,
     }
 
+    struct ForwardingExtensionTableConsumer;
     struct ReorderedExtensionTableConsumer;
     struct IncompatibleExtensionTableConsumer;
     struct NullableExtensionTableConsumer;
@@ -914,31 +917,63 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             self.called.store(true, Ordering::SeqCst);
 
             let detail = context.extension_table.detail.as_ref().unwrap();
             assert_eq!(detail.type_url, "type.example/custom");
             assert_eq!(detail.value.as_ref(), &[25, 100]);
 
-            if let Some(filter) = context.best_effort_filter {
-                assert_eq!(filter, &true_filter());
-            }
-            if let Some(advanced_extension) = context.advanced_extension {
-                assert_eq!(
-                    advanced_extension.optimization[0].type_url,
-                    "type.example/optimization"
-                );
-                assert_eq!(
-                    advanced_extension.enhancement.as_ref().unwrap().type_url,
-                    "type.example/enhancement"
-                );
-            }
+            Ok(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: DFSchemaRef::new(context.base_schema.clone()),
+            })
+            .into())
+        }
+    }
+
+    #[async_trait]
+    impl SubstraitConsumer for ForwardingExtensionTableConsumer {
+        async fn resolve_table_ref(
+            &self,
+            _table_ref: &TableReference,
+        ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+            Ok(None)
+        }
+
+        fn get_extensions(&self) -> &Extensions {
+            TEST_EXTENSIONS.deref()
+        }
+
+        fn get_function_registry(&self) -> &impl FunctionRegistry {
+            TEST_SESSION_STATE.deref()
+        }
+
+        async fn resolve_extension_table(
+            &self,
+            context: ExtensionTableContext<'_>,
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
+            // Pin unconditionally that the best-effort filter and advanced extension are
+            // forwarded into the context. Asserting inside `if let Some(..)` would let a
+            // regression that drops them to None pass silently.
+            assert_eq!(context.best_effort_filter, Some(&true_filter()));
+            let advanced_extension = context
+                .advanced_extension
+                .expect("advanced_extension should be forwarded");
+            assert_eq!(
+                advanced_extension.optimization[0].type_url,
+                "type.example/optimization"
+            );
+            assert_eq!(
+                advanced_extension.enhancement.as_ref().unwrap().type_url,
+                "type.example/enhancement"
+            );
 
             Ok(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: DFSchemaRef::new(context.base_schema.clone()),
-            }))
+            })
+            .into())
         }
     }
 
@@ -962,7 +997,7 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             _context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             let schema = DFSchema::new_with_metadata(
                 vec![
                     (None, Arc::new(Field::new("extra", DataType::Boolean, true))),
@@ -985,7 +1020,8 @@ mod tests {
                         df_bool_expression(false),
                     ],
                 ],
-            }))
+            })
+            .into())
         }
     }
 
@@ -1009,7 +1045,7 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             _context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             let schema = DFSchema::new_with_metadata(
                 vec![(None, Arc::new(Field::new("a", DataType::Boolean, true)))],
                 Default::default(),
@@ -1017,7 +1053,8 @@ mod tests {
             Ok(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: DFSchemaRef::new(schema),
-            }))
+            })
+            .into())
         }
     }
 
@@ -1041,7 +1078,7 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             _context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             let schema = DFSchema::new_with_metadata(
                 vec![(None, Arc::new(Field::new("a", DataType::Boolean, true)))],
                 Default::default(),
@@ -1049,7 +1086,8 @@ mod tests {
             Ok(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: DFSchemaRef::new(schema),
-            }))
+            })
+            .into())
         }
     }
 
@@ -1073,11 +1111,12 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             Ok(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: true,
                 schema: DFSchemaRef::new(context.base_schema.clone()),
-            }))
+            })
+            .into())
         }
     }
 
@@ -1101,7 +1140,7 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             _context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("a", DataType::Boolean, true),
                 Field::new("extra", DataType::Boolean, true),
@@ -1122,7 +1161,7 @@ mod tests {
             .with_projection(Some(vec![0, 2]))
             .build()?;
 
-            Ok(LogicalPlan::TableScan(scan))
+            Ok(LogicalPlan::TableScan(scan).into())
         }
     }
 
@@ -1146,7 +1185,7 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             _context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             let source_schema = Arc::new(Schema::new(vec![
                 Field::new("a_0", DataType::Boolean, true),
                 Field::new("a_1", DataType::Boolean, true),
@@ -1172,7 +1211,7 @@ mod tests {
                 statistics_requests: Default::default(),
             };
 
-            Ok(LogicalPlan::TableScan(scan))
+            Ok(LogicalPlan::TableScan(scan).into())
         }
     }
 
@@ -1196,15 +1235,16 @@ mod tests {
         async fn resolve_extension_table(
             &self,
             context: ExtensionTableContext<'_>,
-        ) -> datafusion::common::Result<LogicalPlan> {
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
             let plan = LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: DFSchemaRef::new(context.base_schema.clone()),
             });
 
-            LogicalPlanBuilder::from(plan)
+            Ok(LogicalPlanBuilder::from(plan)
                 .filter(df_bool_expression(true))?
-                .build()
+                .build()?
+                .into())
         }
     }
 
@@ -2067,16 +2107,14 @@ mod tests {
 
     #[tokio::test]
     async fn extension_table_read_uses_consumer_handler() {
-        let consumer = ExtensionTableConsumer {
-            called: AtomicBool::new(false),
-        };
+        // The handler asserts the forwarded fields; reaching a built plan proves it ran.
+        let consumer = ForwardingExtensionTableConsumer;
         let mut read = extension_table_read(Some(extension_detail()));
         read.best_effort_filter = Some(Box::new(true_filter()));
         read.advanced_extension = Some(advanced_extension());
 
         let plan = from_read_rel(&consumer, &read).await.unwrap();
 
-        assert!(consumer.called.load(Ordering::SeqCst));
         assert_eq!(plan.schema().fields().len(), 1);
         assert_eq!(plan.schema().fields()[0].name(), "value");
     }
@@ -2714,10 +2752,13 @@ mod tests {
             .await
             .unwrap_err();
 
+        // Must be the no-detail branch, not the "ExtensionTable: <type_url>" branch (whose
+        // message also contains "Missing handler for ExtensionTable" as a prefix).
+        let message = err.to_string();
         assert!(
-            err.to_string()
-                .contains("Missing handler for ExtensionTable"),
+            message.contains("Missing handler for ExtensionTable"),
             "got: {err}"
         );
+        assert!(!message.contains("ExtensionTable:"), "got: {err}");
     }
 }
