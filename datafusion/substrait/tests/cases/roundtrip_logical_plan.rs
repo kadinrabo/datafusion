@@ -1877,9 +1877,9 @@ async fn roundtrip_placeholder_typed_int64() -> Result<()> {
 
     assert_snapshot!(
     plan2,
-    @r"
+    @"
     Filter: data.a > $1
-      TableScan: data
+      TableScan: data projection=[a, b, c, d, e, f]
     "
     );
 
@@ -1911,9 +1911,9 @@ async fn roundtrip_placeholder_multiple_typed() -> Result<()> {
 
     assert_snapshot!(
     plan2,
-    @r"
+    @"
     Filter: data.a > $1 AND data.b < $2
-      TableScan: data
+      TableScan: data projection=[a, b, c, d, e, f]
     "
     );
 
@@ -1940,9 +1940,9 @@ async fn roundtrip_placeholder_typed_utf8() -> Result<()> {
 
     assert_snapshot!(
     plan2,
-    @r"
+    @"
     Filter: data.f = $1
-      TableScan: data
+      TableScan: data projection=[a, b, c, d, e, f]
     "
     );
 
