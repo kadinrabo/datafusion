@@ -27,7 +27,6 @@ use datafusion::common::{
     plan_err, substrait_datafusion_err, substrait_err,
 };
 use datafusion::datasource::provider_as_source;
-use datafusion::logical_expr::utils::split_conjunction_owned;
 use datafusion::logical_expr::{
     Cast, EmptyRelation, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Values,
 };
@@ -52,17 +51,32 @@ pub async fn from_read_rel(
     ) -> datafusion::common::Result<LogicalPlan> {
         let schema = schema.replace_qualifier(table_ref.clone());
 
-        let filters = if let Some(f) = filter {
-            let filter_expr = consumer.consume_expression(f, &schema).await?;
-            split_conjunction_owned(filter_expr)
-        } else {
-            vec![]
+        let provider = match consumer.resolve_table_ref(&table_ref).await? {
+            Some(provider) => provider,
+            None => return plan_err!("No table named '{table_ref}'"),
         };
 
-        let provider = match consumer.resolve_table_ref(&table_ref).await? {
-            Some(ref provider) => Arc::clone(provider),
-            _ => return plan_err!("No table named '{table_ref}'"),
-        };
+        // A ReadRel filter is evaluated over the base schema, before projection, so it
+        // must be applied as a Filter node below the projection (so it can reference
+        // projected-away columns) rather than pushed into the scan. TableScan.filters is
+        // advisory: a provider without exact pushdown silently drops it, which previously
+        // made a filtered read return every row. Scan all columns and let the shared tail
+        // add the Filter and the Projection; PushDownFilter then pushes the predicate into
+        // capable providers.
+        if filter.is_some() {
+            let plan =
+                LogicalPlanBuilder::scan(table_ref, provider_as_source(provider), None)?
+                    .build()?;
+            return apply_read_rel_filter_and_projection(
+                consumer, plan, schema, projection, filter,
+            )
+            .await;
+        }
+
+        // With no filter, push the projection into the scan. This is a plain projection
+        // pushdown, and it also lets a provider whose schema has duplicate column names be
+        // read at all, by selecting a non-duplicate subset (a bare scan over duplicate
+        // qualified names cannot form a schema).
         let unqualified_schema = schema.clone().strip_qualifiers();
         let scan_projection = if arrow_schema_matches_by_position(
             provider.schema().as_ref(),
@@ -76,44 +90,25 @@ pub async fn from_read_rel(
         } else {
             None
         };
-        let projected_schema = scan_projection
-            .is_some()
-            .then(|| apply_masking(schema.clone(), projection))
-            .transpose()?;
 
-        let plan = LogicalPlanBuilder::scan_with_filters(
+        let has_scan_projection = scan_projection.is_some();
+        let plan = LogicalPlanBuilder::scan(
             table_ref,
-            provider_as_source(Arc::clone(&provider)),
+            provider_as_source(provider),
             scan_projection,
-            filters,
         )?
         .build()?;
 
-        if let Some(projected_schema) = projected_schema {
+        if has_scan_projection {
+            let projected_schema = apply_masking(schema, projection)?;
             ensure_schema_compatibility_by_position(plan.schema(), &projected_schema)?;
             return Ok(plan);
         }
 
-        let schema_matches_by_position =
-            plan.schema().logically_equivalent_names_and_types(&schema);
-        if schema_matches_by_position {
-            ensure_schema_compatibility_by_position(plan.schema(), &schema)?;
-        } else {
-            if schema_has_duplicate_field_names(&schema) {
-                return not_impl_err!(
-                    "ReadRel schemas with duplicate field names must match by position"
-                );
-            }
-            ensure_schema_compatibility(plan.schema(), schema.clone())?;
-        }
-
-        apply_read_rel_projection(
-            plan,
-            schema,
-            projection,
-            schema_matches_by_position,
-            false,
-        )
+        // The scan schema did not match the declared schema by position; reconcile and
+        // project by name through the shared tail (there is no filter to apply).
+        apply_read_rel_filter_and_projection(consumer, plan, schema, projection, &None)
+            .await
     }
 
     let named_struct = read.base_schema.as_ref().ok_or_else(|| {
@@ -350,10 +345,9 @@ fn apply_read_rel_projection(
         Some(column_indices) => {
             apply_projection_with_indices(plan, &schema, column_indices)
         }
-        None if force_aliases => {
-            let column_indices = (0..schema.fields().len()).collect();
-            apply_projection_with_indices_and_aliases(plan, &schema, column_indices)
-        }
+        // `force_aliases` implies duplicate field names, which the guard above already
+        // rejects when there is no projection mask (an absent mask leaves the duplicates
+        // in place), so the `None` case is only ever reached with `force_aliases == false`.
         None => apply_projection(plan, &schema),
     }
 }
@@ -1515,6 +1509,31 @@ mod tests {
             &["a", "b"],
         ))
         .await;
+    }
+
+    async fn assert_read_applies_filter(mut read: ReadRel) {
+        let consumer =
+            TableConsumer::new_with_bool_columns(&["a"], &[vec![true, false]]).unwrap();
+        read.filter = Some(Box::new(field_reference_filter(0)));
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        // The filter must be enforced as a Filter node. Leaving it in the advisory
+        // TableScan.filters slot silently drops it for any provider without exact
+        // pushdown (the default), so this would return both rows instead of one.
+        assert_bool_rows(plan, &[vec![Some(true)]]).await;
+    }
+
+    #[tokio::test]
+    async fn named_table_read_applies_filter() {
+        assert_read_applies_filter(named_table_read_with_bool_fields("source", &["a"]))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn local_files_read_applies_filter() {
+        assert_read_applies_filter(local_files_read_with_bool_fields("source", &["a"]))
+            .await;
     }
 
     async fn assert_read_projects_duplicate_table_scan_column(mut read: ReadRel) {
