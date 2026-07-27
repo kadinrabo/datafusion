@@ -711,7 +711,7 @@ fn apply_projection_with_indices_inner(
             Ok(LogicalPlan::EmptyRelation(empty))
         }
         _ => {
-            if schema_has_duplicate_field_names(&df_schema) {
+            if projection_references_duplicate_field_names(&df_schema, &column_indices) {
                 return not_impl_err!(
                     "ReadRel projections over generic plans with duplicate field names are not supported"
                 );
@@ -732,7 +732,11 @@ fn apply_projection_with_indices_inner(
                 exprs
             };
 
-            LogicalPlanBuilder::from(plan).project(exprs)?.build()
+            LogicalPlanBuilder::from(plan)
+                .project_with_validation(
+                    exprs.into_iter().map(|expr| (expr, false)).collect(),
+                )?
+                .build()
         }
     }
 }
@@ -769,6 +773,23 @@ fn schema_has_duplicate_field_names(schema: &DFSchema) -> bool {
                         && left_field.name() == right_field.name()
                 })
         })
+}
+
+fn projection_references_duplicate_field_names(
+    schema: &DFSchema,
+    column_indices: &[usize],
+) -> bool {
+    column_indices.iter().any(|index| {
+        let (qualifier, field) = schema.qualified_field(*index);
+        schema
+            .iter()
+            .enumerate()
+            .any(|(other_index, (other_qualifier, other_field))| {
+                other_index != *index
+                    && qualifier == other_qualifier
+                    && field.name() == other_field.name()
+            })
+    })
 }
 
 fn unqualified_field_index(
@@ -820,7 +841,7 @@ mod tests {
     use datafusion::common::ScalarValue;
     use datafusion::datasource::MemTable;
     use datafusion::execution::FunctionRegistry;
-    use datafusion::logical_expr::{Projection, TableScan, TableScanBuilder};
+    use datafusion::logical_expr::{Limit, Projection, TableScan, TableScanBuilder};
     use datafusion::prelude::SessionContext;
     use pbjson_types::Any as ProtoAny;
     use std::ops::Deref;
@@ -848,6 +869,7 @@ mod tests {
     struct ProjectedTableScanExtensionTableConsumer;
     struct DuplicateNameTableScanExtensionTableConsumer;
     struct DuplicateNameGenericExtensionTableConsumer;
+    struct DuplicateExtraFieldsGenericExtensionTableConsumer;
     struct TableConsumer {
         table: Arc<dyn TableProvider>,
     }
@@ -1245,6 +1267,46 @@ mod tests {
                 .filter(df_bool_expression(true))?
                 .build()?
                 .into())
+        }
+    }
+
+    #[async_trait]
+    impl SubstraitConsumer for DuplicateExtraFieldsGenericExtensionTableConsumer {
+        async fn resolve_table_ref(
+            &self,
+            _table_ref: &TableReference,
+        ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+            Ok(None)
+        }
+
+        fn get_extensions(&self) -> &Extensions {
+            TEST_EXTENSIONS.deref()
+        }
+
+        fn get_function_registry(&self) -> &impl FunctionRegistry {
+            TEST_SESSION_STATE.deref()
+        }
+
+        async fn resolve_extension_table(
+            &self,
+            _context: ExtensionTableContext<'_>,
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
+            let schema = DFSchema::try_from(Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Boolean, true),
+                Field::new("aux", DataType::Boolean, true),
+                Field::new("aux", DataType::Boolean, true),
+            ])))?;
+            let plan = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: DFSchemaRef::new(schema),
+            });
+
+            Ok(LogicalPlan::Limit(Limit {
+                skip: None,
+                fetch: None,
+                input: Arc::new(plan),
+            })
+            .into())
         }
     }
 
@@ -2404,6 +2466,21 @@ mod tests {
             ),
             "got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn extension_table_projection_allows_duplicate_unselected_extra_fields() {
+        let consumer = DuplicateExtraFieldsGenericExtensionTableConsumer;
+        let read =
+            extension_table_read_with_bool_fields(Some(extension_detail()), &["a"]);
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_unqualified_schema(plan.schema(), &["a"]);
+        let LogicalPlan::Projection(projection) = &plan else {
+            panic!("expected Projection, got {plan:?}");
+        };
+        assert_projection_columns(projection, &["a"]);
     }
 
     #[tokio::test]
