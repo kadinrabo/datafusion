@@ -26,7 +26,7 @@ use datafusion::common::{
 use datafusion::datasource::provider_as_source;
 use datafusion::logical_expr::utils::split_conjunction_owned;
 use datafusion::logical_expr::{
-    EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, Values,
+    EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, TableSource, Values,
 };
 use std::sync::Arc;
 use substrait::proto::expression::MaskExpression;
@@ -47,6 +47,30 @@ pub async fn from_read_rel(
         projection: &Option<MaskExpression>,
         filter: &Option<Box<Expression>>,
     ) -> datafusion::common::Result<LogicalPlan> {
+        let provider = match consumer.resolve_table_ref(&table_ref).await? {
+            Some(provider) => provider,
+            None => return plan_err!("No table named '{table_ref}'"),
+        };
+
+        read_with_source(
+            consumer,
+            table_ref,
+            provider_as_source(provider),
+            schema,
+            projection,
+            filter,
+        )
+        .await
+    }
+
+    async fn read_with_source(
+        consumer: &impl SubstraitConsumer,
+        table_ref: TableReference,
+        source: Arc<dyn TableSource>,
+        schema: DFSchema,
+        projection: &Option<MaskExpression>,
+        filter: &Option<Box<Expression>>,
+    ) -> datafusion::common::Result<LogicalPlan> {
         let schema = schema.replace_qualifier(table_ref.clone());
 
         let filters = if let Some(f) = filter {
@@ -56,21 +80,11 @@ pub async fn from_read_rel(
             vec![]
         };
 
-        let plan = {
-            let provider = match consumer.resolve_table_ref(&table_ref).await? {
-                Some(ref provider) => Arc::clone(provider),
-                _ => return plan_err!("No table named '{table_ref}'"),
-            };
+        let plan =
+            LogicalPlanBuilder::scan_with_filters(table_ref, source, None, filters)?
+                .build()?;
 
-            LogicalPlanBuilder::scan_with_filters(
-                table_ref,
-                provider_as_source(Arc::clone(&provider)),
-                None,
-                filters,
-            )?
-            .build()?
-        };
-
+        // The resolved source must match base_schema, including for extension tables.
         ensure_schema_compatibility(plan.schema(), schema.clone())?;
 
         let schema = apply_masking(schema, projection)?;
