@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::logical_plan::consumer::SubstraitConsumer;
 use crate::logical_plan::consumer::from_substrait_literal;
 use crate::logical_plan::consumer::from_substrait_named_struct;
 use crate::logical_plan::consumer::utils::ensure_schema_compatibility;
+use crate::logical_plan::consumer::{ResolvedExtensionTable, SubstraitConsumer};
 use datafusion::common::{
     DFSchema, DFSchemaRef, TableReference, not_impl_err, plan_err,
     substrait_datafusion_err, substrait_err,
@@ -224,6 +224,20 @@ pub async fn from_read_rel(
             read_with_schema(
                 consumer,
                 table_reference,
+                substrait_schema,
+                &read.projection,
+                &read.filter,
+            )
+            .await
+        }
+        Some(ReadType::ExtensionTable(ext)) => {
+            let ResolvedExtensionTable { table_name, source } =
+                consumer.consume_extension_table(ext).await?;
+
+            read_with_source(
+                consumer,
+                table_name,
+                source,
                 substrait_schema,
                 &read.projection,
                 &read.filter,

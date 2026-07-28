@@ -33,9 +33,10 @@ use datafusion::common::datatype::FieldExt;
 use datafusion::common::{
     DFSchema, ScalarValue, TableReference, not_impl_err, substrait_err,
 };
+use datafusion::datasource::provider_as_source;
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::expr::LambdaVariable;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan};
+use datafusion::logical_expr::{Expr, Extension, LogicalPlan, TableSource};
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use substrait::proto::expression as substrait_expression;
@@ -49,6 +50,37 @@ use substrait::proto::{
     Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, FetchRel,
     FilterRel, JoinRel, ProjectRel, ReadRel, Rel, SetRel, SortRel, r#type,
 };
+
+/// A table source resolved from a Substrait `ExtensionTable` read.
+///
+/// The source's schema must match the read's `base_schema`.
+#[non_exhaustive]
+pub struct ResolvedExtensionTable {
+    pub(crate) table_name: TableReference,
+    pub(crate) source: Arc<dyn TableSource>,
+}
+
+impl ResolvedExtensionTable {
+    pub fn from_provider(
+        table_name: impl Into<TableReference>,
+        provider: Arc<dyn TableProvider>,
+    ) -> Self {
+        Self {
+            table_name: table_name.into(),
+            source: provider_as_source(provider),
+        }
+    }
+
+    pub fn from_source(
+        table_name: impl Into<TableReference>,
+        source: Arc<dyn TableSource>,
+    ) -> Self {
+        Self {
+            table_name: table_name.into(),
+            source,
+        }
+    }
+}
 
 #[async_trait]
 /// This trait is used to consume Substrait plans, converting them into DataFusion Logical Plans.
@@ -448,6 +480,21 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
 
     // The details of extension relations, and how to handle them, are fully up to users to specify.
     // The following methods allow users to customize the consumer behaviour
+
+    /// Returns a table source. The generic read path builds the `TableScan` and applies the
+    /// read's filter and projection.
+    async fn consume_extension_table(
+        &self,
+        table: &proto::read_rel::ExtensionTable,
+    ) -> datafusion::common::Result<ResolvedExtensionTable> {
+        if let Some(detail) = table.detail.as_ref() {
+            return substrait_err!(
+                "Missing handler for ExtensionTable: {}",
+                detail.type_url
+            );
+        }
+        substrait_err!("Missing handler for ExtensionTable")
+    }
 
     async fn consume_extension_leaf(
         &self,
