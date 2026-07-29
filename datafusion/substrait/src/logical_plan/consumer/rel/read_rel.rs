@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::logical_plan::consumer::SubstraitConsumer;
 use crate::logical_plan::consumer::from_substrait_literal;
 use crate::logical_plan::consumer::from_substrait_named_struct;
 use crate::logical_plan::consumer::utils::ensure_schema_compatibility;
-use crate::logical_plan::consumer::{ResolvedExtensionTable, SubstraitConsumer};
 use datafusion::common::{
     Column, DFSchema, DFSchemaRef, TableReference, not_impl_err, plan_err,
     substrait_datafusion_err, substrait_err,
@@ -34,6 +34,15 @@ use substrait::proto::read_rel::ReadType;
 use substrait::proto::read_rel::local_files::file_or_files::PathType::UriFile;
 use substrait::proto::{Expression, ReadRel};
 use url::Url;
+
+/// What a `ReadRel`'s read type resolves to, before the read's filter and projection are applied.
+pub(crate) enum ResolvedRead {
+    Source {
+        table_name: TableReference,
+        source: Arc<dyn TableSource>,
+    },
+    Plan(LogicalPlan),
+}
 
 #[expect(deprecated)]
 pub async fn from_read_rel(
@@ -52,10 +61,12 @@ pub async fn from_read_rel(
             None => return plan_err!("No table named '{table_ref}'"),
         };
 
-        read_with_source(
+        read_with_resolved(
             consumer,
-            table_ref,
-            provider_as_source(provider),
+            ResolvedRead::Source {
+                table_name: table_ref,
+                source: provider_as_source(provider),
+            },
             schema,
             projection,
             filter,
@@ -63,28 +74,56 @@ pub async fn from_read_rel(
         .await
     }
 
-    async fn read_with_source(
+    async fn read_with_resolved(
         consumer: &impl SubstraitConsumer,
-        table_ref: TableReference,
-        source: Arc<dyn TableSource>,
+        resolved: ResolvedRead,
         schema: DFSchema,
         projection: &Option<MaskExpression>,
         filter: &Option<Box<Expression>>,
     ) -> datafusion::common::Result<LogicalPlan> {
-        let schema = schema.replace_qualifier(table_ref.clone());
+        // A scan absorbs both the filter and the column mask as `TableScan` fields, which is what
+        // round trips back to `ReadRel`; an arbitrary plan can absorb neither, so it gets `Filter`
+        // and `Projection` nodes. `ReadRel.filter` is defined against the base schema, so it is
+        // applied before the projection and may reference columns the mask drops.
+        let (plan, schema) = match resolved {
+            ResolvedRead::Source { table_name, source } => {
+                let schema = schema.replace_qualifier(table_name.clone());
 
-        let filters = if let Some(f) = filter {
-            let filter_expr = consumer.consume_expression(f, &schema).await?;
-            split_conjunction_owned(filter_expr)
-        } else {
-            vec![]
-        };
+                let filters = if let Some(f) = filter {
+                    let filter_expr = consumer.consume_expression(f, &schema).await?;
+                    split_conjunction_owned(filter_expr)
+                } else {
+                    vec![]
+                };
 
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref, source, None, filters)?
+                // A source is expected to apply the filters it is handed, and nothing enforces it:
+                // they reach `TableProvider::scan_with_args` with no `FilterExec` and no
+                // `supports_filters_pushdown` check, so one that drops them returns every row.
+                let plan = LogicalPlanBuilder::scan_with_filters(
+                    table_name, source, None, filters,
+                )?
                 .build()?;
 
-        // The resolved source must match base_schema, including for extension tables.
+                (plan, schema)
+            }
+            ResolvedRead::Plan(plan) => {
+                let plan = match filter {
+                    Some(f) => {
+                        let filter_expr = consumer.consume_expression(f, &schema).await?;
+                        LogicalPlanBuilder::from(plan)
+                            .filter(filter_expr)?
+                            .build()?
+                    }
+                    None => plan,
+                };
+
+                (plan, schema)
+            }
+        };
+
+        // Reconciliation is by unqualified name, so extra columns and a different column order are
+        // fine, but a resolved plan carrying duplicate names (a join with an `id` on both sides) is
+        // ambiguous and rejected, as is a Substrait `required` field over a nullable column.
         ensure_schema_compatibility(plan.schema(), schema.clone())?;
 
         let schema = apply_masking(schema, projection)?;
@@ -128,13 +167,6 @@ pub async fn from_read_rel(
             .await
         }
         Some(ReadType::VirtualTable(vt)) => {
-            if vt.values.is_empty() && vt.expressions.is_empty() {
-                return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
-                    produce_one_row: false,
-                    schema: DFSchemaRef::new(substrait_schema),
-                }));
-            }
-
             // Check for produce_one_row pattern in both old (values) and new (expressions) formats.
             // A VirtualTable with exactly one row containing only empty/default fields represents
             // an EmptyRelation with produce_one_row=true. This pattern is used for queries without
@@ -152,42 +184,55 @@ pub async fn from_read_rel(
                     && substrait_schema.fields().is_empty()
                     && vt.expressions[0].fields.is_empty());
 
-            if is_produce_one_row {
-                return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
-                    produce_one_row: true,
-                    schema: DFSchemaRef::new(substrait_schema),
-                }));
-            }
+            let schema = DFSchemaRef::new(substrait_schema.clone());
 
-            let values = if !vt.expressions.is_empty() {
-                let mut exprs = vec![];
-                for row in &vt.expressions {
-                    let mut row_exprs = vec![];
-                    for expression in &row.fields {
-                        let expr = consumer
-                            .consume_expression(expression, &substrait_schema)
-                            .await?;
-                        row_exprs.push(expr);
-                    }
-                    // For expressions, validate against top-level schema fields, not nested names
-                    if row_exprs.len() != substrait_schema.fields().len() {
-                        return substrait_err!(
-                            "Field count mismatch: expected {} fields but found {} in virtual table row",
-                            substrait_schema.fields().len(),
-                            row_exprs.len()
-                        );
-                    }
-                    exprs.push(row_exprs);
-                }
-                exprs
+            let plan = if vt.values.is_empty() && vt.expressions.is_empty() {
+                LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema,
+                })
+            } else if is_produce_one_row {
+                LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: true,
+                    schema,
+                })
             } else {
-                convert_literal_rows(consumer, vt, named_struct)?
+                let values = if !vt.expressions.is_empty() {
+                    let mut exprs = vec![];
+                    for row in &vt.expressions {
+                        let mut row_exprs = vec![];
+                        for expression in &row.fields {
+                            let expr = consumer
+                                .consume_expression(expression, &substrait_schema)
+                                .await?;
+                            row_exprs.push(expr);
+                        }
+                        // For expressions, validate against top-level schema fields, not nested names
+                        if row_exprs.len() != substrait_schema.fields().len() {
+                            return substrait_err!(
+                                "Field count mismatch: expected {} fields but found {} in virtual table row",
+                                substrait_schema.fields().len(),
+                                row_exprs.len()
+                            );
+                        }
+                        exprs.push(row_exprs);
+                    }
+                    exprs
+                } else {
+                    convert_literal_rows(consumer, vt, named_struct)?
+                };
+
+                LogicalPlan::Values(Values { schema, values })
             };
 
-            Ok(LogicalPlan::Values(Values {
-                schema: DFSchemaRef::new(substrait_schema),
-                values,
-            }))
+            read_with_resolved(
+                consumer,
+                ResolvedRead::Plan(plan),
+                substrait_schema,
+                &read.projection,
+                &read.filter,
+            )
+            .await
         }
         Some(ReadType::LocalFiles(lf)) => {
             fn extract_filename(name: &str) -> Option<String> {
@@ -231,13 +276,11 @@ pub async fn from_read_rel(
             .await
         }
         Some(ReadType::ExtensionTable(ext)) => {
-            let ResolvedExtensionTable { table_name, source } =
-                consumer.consume_extension_table(ext).await?;
+            let resolved = consumer.consume_extension_table(ext).await?.kind;
 
-            read_with_source(
+            read_with_resolved(
                 consumer,
-                table_name,
-                source,
+                resolved,
                 substrait_schema,
                 &read.projection,
                 &read.filter,
@@ -378,20 +421,27 @@ fn apply_projection(
 mod tests {
     use super::*;
     use crate::extensions::Extensions;
+    use crate::logical_plan::consumer::ResolvedExtensionTable;
     use crate::logical_plan::consumer::utils::tests::{
         TEST_EXTENSIONS, TEST_SESSION_STATE, test_consumer,
+    };
+    use crate::logical_plan::producer::{
+        DefaultSubstraitProducer, to_substrait_literal, to_substrait_named_struct,
     };
     use crate::variation_const::DEFAULT_TYPE_VARIATION_REF;
     use async_trait::async_trait;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::TableProvider;
+    use datafusion::common::ScalarValue;
     use datafusion::datasource::MemTable;
     use datafusion::execution::FunctionRegistry;
+    use insta::assert_snapshot;
     use pbjson_types::Any as ProtoAny;
     use std::ops::Deref;
     use substrait::proto::expression::field_reference::{
         ReferenceType as FieldReferenceType, RootReference, RootType,
     };
+    use substrait::proto::expression::literal::Struct as LiteralStruct;
     use substrait::proto::expression::mask_expression::{StructItem, StructSelect};
     use substrait::proto::expression::reference_segment::{
         ReferenceType as SegmentReferenceType, StructField,
@@ -505,6 +555,113 @@ mod tests {
                 root_type: Some(RootType::RootReference(RootReference {})),
             }))),
         }
+    }
+
+    fn df_schema(fields: Vec<Field>) -> DFSchemaRef {
+        Arc::new(DFSchema::try_from(Schema::new(fields)).unwrap())
+    }
+
+    /// The schema a read advertises as its `base_schema`, and that the read produces.
+    fn base_schema() -> DFSchemaRef {
+        df_schema(vec![
+            Field::new("event_id", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+            Field::new("weight", DataType::Int32, true),
+        ])
+    }
+
+    /// A read of `base`, optionally masked to `mask` (indices into `base`) and filtered on the
+    /// `filter_field`'th column of `base`.
+    fn read_of(
+        base: &DFSchemaRef,
+        read_type: ReadType,
+        mask: Option<&[i32]>,
+        filter_field: Option<i32>,
+    ) -> ReadRel {
+        let mut producer = DefaultSubstraitProducer::new(TEST_SESSION_STATE.deref());
+        ReadRel {
+            base_schema: Some(to_substrait_named_struct(&mut producer, base).unwrap()),
+            filter: filter_field.map(|field| Box::new(field_reference_filter(field))),
+            projection: mask.map(projection),
+            read_type: Some(read_type),
+            ..Default::default()
+        }
+    }
+
+    /// A `VirtualTable` of literal rows, in the deprecated `values` encoding the producer emits.
+    #[expect(deprecated)]
+    fn virtual_table(rows: Vec<Vec<ScalarValue>>) -> ReadType {
+        let mut producer = DefaultSubstraitProducer::new(TEST_SESSION_STATE.deref());
+        ReadType::VirtualTable(read_rel::VirtualTable {
+            values: rows
+                .iter()
+                .map(|row| LiteralStruct {
+                    fields: row
+                        .iter()
+                        .map(|value| to_substrait_literal(&mut producer, value).unwrap())
+                        .collect(),
+                })
+                .collect(),
+            expressions: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn virtual_table_read_applies_filter_and_projection() {
+        // The read keeps [region, event_id] and filters on keep_row, which the projection drops.
+        // A virtual table is not a scan, so neither can be pushed into one.
+        let read = read_of(
+            &base_schema(),
+            virtual_table(vec![
+                vec![
+                    ScalarValue::from(41_i64),
+                    ScalarValue::from("emea"),
+                    ScalarValue::from(true),
+                    ScalarValue::from(7_i32),
+                ],
+                vec![
+                    ScalarValue::from(42_i64),
+                    ScalarValue::from("apac"),
+                    ScalarValue::from(false),
+                    ScalarValue::from(8_i32),
+                ],
+            ]),
+            Some(&[1, 0]),
+            Some(2),
+        );
+
+        let plan = from_read_rel(&test_consumer(), &read).await.unwrap();
+
+        assert_snapshot!(plan, @r#"
+        Projection: region, event_id
+          Filter: keep_row
+            Values: (Int64(41), Utf8("emea"), Boolean(true), Int32(7)), (Int64(42), Utf8("apac"), Boolean(false), Int32(8))
+        "#);
+        // Output is exactly the masked columns, in the mask's order.
+        assert_eq!(plan.schema().field_names(), vec!["region", "event_id"]);
+    }
+
+    #[tokio::test]
+    async fn virtual_table_produce_one_row_is_unchanged() {
+        // The phantom row of a FROM-less query has an empty base schema and no mask or filter, so
+        // the shared tail has to hand it back exactly as it was.
+        let read = read_of(
+            &Arc::new(DFSchema::empty()),
+            virtual_table(vec![vec![]]),
+            None,
+            None,
+        );
+
+        let plan = from_read_rel(&test_consumer(), &read).await.unwrap();
+
+        assert_eq!(
+            plan,
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: true,
+                schema: Arc::new(DFSchema::empty()),
+            })
+        );
     }
 
     #[tokio::test]
