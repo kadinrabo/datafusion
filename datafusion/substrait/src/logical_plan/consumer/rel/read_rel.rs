@@ -432,9 +432,11 @@ mod tests {
     use async_trait::async_trait;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::TableProvider;
-    use datafusion::common::ScalarValue;
+    use datafusion::common::{ScalarValue, assert_contains};
     use datafusion::datasource::MemTable;
+    use datafusion::datasource::empty::EmptyTable;
     use datafusion::execution::FunctionRegistry;
+    use datafusion::logical_expr::lit;
     use insta::assert_snapshot;
     use pbjson_types::Any as ProtoAny;
     use std::ops::Deref;
@@ -484,6 +486,47 @@ mod tests {
                 TableReference::bare("ext_orders"),
                 provider,
             ))
+        }
+    }
+
+    /// What [`ResolvingConsumer`] hands back for every extension table it sees.
+    enum Resolution {
+        Plan(LogicalPlan),
+        Source(Arc<dyn TableSource>),
+    }
+
+    /// Resolves every `ExtensionTable` read to a fixed [`Resolution`], ignoring the detail.
+    struct ResolvingConsumer {
+        resolution: Resolution,
+    }
+
+    #[async_trait]
+    impl SubstraitConsumer for ResolvingConsumer {
+        async fn resolve_table_ref(
+            &self,
+            _table_ref: &TableReference,
+        ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+            Ok(None)
+        }
+
+        fn get_extensions(&self) -> &Extensions {
+            TEST_EXTENSIONS.deref()
+        }
+
+        fn get_function_registry(&self) -> &impl FunctionRegistry {
+            TEST_SESSION_STATE.deref()
+        }
+
+        async fn consume_extension_table(
+            &self,
+            _table: &read_rel::ExtensionTable,
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
+            Ok(match &self.resolution {
+                Resolution::Plan(plan) => ResolvedExtensionTable::from_plan(plan.clone()),
+                Resolution::Source(source) => {
+                    ResolvedExtensionTable::from_source("events", Arc::clone(source))
+                }
+            })
         }
     }
 
@@ -587,6 +630,33 @@ mod tests {
             read_type: Some(read_type),
             ..Default::default()
         }
+    }
+
+    /// An `ExtensionTable` read type, for the consumers that ignore the detail.
+    fn extension_table() -> ReadType {
+        ReadType::ExtensionTable(read_rel::ExtensionTable { detail: None })
+    }
+
+    /// A generator-shaped plan: values, not a scan of anything.
+    ///
+    /// Built directly rather than through [`LogicalPlanBuilder::values_with_schema`], which names
+    /// the columns `column1..columnN` instead of taking the names from the schema.
+    fn generator(plan_schema: &DFSchemaRef, values: Vec<Vec<Expr>>) -> LogicalPlan {
+        LogicalPlan::Values(Values {
+            schema: Arc::clone(plan_schema),
+            values,
+        })
+    }
+
+    /// A generator producing the full [`base_schema`].
+    fn base_generator() -> LogicalPlan {
+        generator(
+            &base_schema(),
+            vec![
+                vec![lit(41_i64), lit("emea"), lit(true), lit(7_i32)],
+                vec![lit(42_i64), lit("apac"), lit(false), lit(8_i32)],
+            ],
+        )
     }
 
     /// A `VirtualTable` of literal rows, in the deprecated `values` encoding the producer emits.
@@ -720,6 +790,114 @@ mod tests {
             err.to_string()
                 .contains("Missing handler for ExtensionTable: type.example/custom"),
             "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_filters_then_projects() {
+        // The mask keeps region and event_id, in that order, while the filter is on keep_row,
+        // which the mask drops. Both have to be honoured: ReadRel.filter is defined against the
+        // base schema, so it is evaluated before the projection narrows it.
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(base_generator()),
+        };
+        let read = read_of(&base_schema(), extension_table(), Some(&[1, 0]), Some(2));
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(plan, @r#"
+        Projection: region, event_id
+          Filter: keep_row
+            Values: (Int64(41), Utf8("emea"), Boolean(true), Int32(7)), (Int64(42), Utf8("apac"), Boolean(false), Int32(8))
+        "#);
+        // Output is exactly the masked columns, in the mask's order.
+        assert_eq!(plan.schema().field_names(), vec!["region", "event_id"]);
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_without_mask_or_filter_is_unchanged() {
+        // Without a mask or a filter the resolved plan is handed back untouched, so a generator
+        // does not pick up a redundant Projection.
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(base_generator()),
+        };
+        let read = read_of(&base_schema(), extension_table(), None, None);
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert!(matches!(plan, LogicalPlan::Values(_)), "{plan}");
+        assert_eq!(
+            plan.schema().field_names(),
+            vec!["event_id", "region", "keep_row", "weight"]
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_with_mistyped_column_errors() {
+        // The generator produces event_id as Utf8 while the read advertises it as Int64, so the
+        // read must be rejected rather than projected into a plan claiming the base schema's types.
+        let plan_schema = df_schema(vec![
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+            Field::new("weight", DataType::Int32, true),
+        ]);
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(generator(
+                &plan_schema,
+                vec![vec![lit("41"), lit("emea"), lit(true), lit(7_i32)]],
+            )),
+        };
+        let read = read_of(&base_schema(), extension_table(), Some(&[0]), None);
+
+        let err = from_read_rel(&consumer, &read).await.unwrap_err();
+
+        assert_contains!(
+            err.to_string(),
+            "Field 'event_id' in Substrait schema has a different type (Int64) \
+             than the corresponding field in the table schema (Utf8)"
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_missing_column_errors() {
+        // A resolved plan missing a base schema column is rejected too, rather than silently
+        // projecting whatever else happens to be there.
+        let plan_schema = df_schema(vec![
+            Field::new("event_id", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+        ]);
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(generator(
+                &plan_schema,
+                vec![vec![lit(41_i64), lit("emea"), lit(true)]],
+            )),
+        };
+        let read = read_of(&base_schema(), extension_table(), Some(&[0]), None);
+
+        let err = from_read_rel(&consumer, &read).await.unwrap_err();
+
+        assert_contains!(err.to_string(), "No field named weight.");
+    }
+
+    #[tokio::test]
+    async fn extension_table_source_pushes_into_scan() {
+        // The source path is unaffected: the filter and the mask are still pushed into the
+        // TableScan rather than becoming plan nodes.
+        let base = base_schema();
+        let source: Arc<dyn TableSource> =
+            provider_as_source(Arc::new(EmptyTable::new(Arc::clone(base.inner()))));
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Source(source),
+        };
+        let read = read_of(&base, extension_table(), Some(&[1, 0]), Some(2));
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(
+            plan,
+            @"TableScan: events projection=[region, event_id], unsupported_filters=[events.keep_row]"
         );
     }
 }
