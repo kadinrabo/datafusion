@@ -336,3 +336,176 @@ fn apply_projection(
         _ => plan_err!("DataFrame passed to apply_projection must be a TableScan"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::Extensions;
+    use crate::logical_plan::consumer::utils::tests::{
+        TEST_EXTENSIONS, TEST_SESSION_STATE,
+    };
+    use crate::logical_plan::producer::{
+        DefaultSubstraitProducer, to_substrait_named_struct,
+    };
+    use async_trait::async_trait;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::catalog::TableProvider;
+    use datafusion::datasource::empty::EmptyTable;
+    use datafusion::execution::FunctionRegistry;
+    use insta::assert_snapshot;
+    use std::ops::Deref;
+    use substrait::proto::expression::field_reference::{
+        ReferenceType as FieldReferenceType, RootReference, RootType,
+    };
+    use substrait::proto::expression::mask_expression::{StructItem, StructSelect};
+    use substrait::proto::expression::reference_segment::{
+        ReferenceType as SegmentReferenceType, StructField,
+    };
+    use substrait::proto::expression::{FieldReference, ReferenceSegment, RexType};
+    use substrait::proto::read_rel;
+
+    /// Resolves every named table to `provider`, so a `NamedTable` read needs no catalog.
+    struct NamedTableConsumer {
+        provider: Arc<dyn TableProvider>,
+    }
+
+    #[async_trait]
+    impl SubstraitConsumer for NamedTableConsumer {
+        async fn resolve_table_ref(
+            &self,
+            _table_ref: &TableReference,
+        ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+            Ok(Some(Arc::clone(&self.provider)))
+        }
+
+        fn get_extensions(&self) -> &Extensions {
+            TEST_EXTENSIONS.deref()
+        }
+
+        fn get_function_registry(&self) -> &impl FunctionRegistry {
+            TEST_SESSION_STATE.deref()
+        }
+    }
+
+    fn projection(fields: &[i32]) -> MaskExpression {
+        MaskExpression {
+            select: Some(StructSelect {
+                struct_items: fields
+                    .iter()
+                    .map(|&field| StructItem { field, child: None })
+                    .collect(),
+            }),
+            maintain_singular_struct: false,
+        }
+    }
+
+    /// A predicate that is just a reference to the boolean field at `field`.
+    fn field_reference_filter(field: i32) -> Expression {
+        Expression {
+            rex_type: Some(RexType::Selection(Box::new(FieldReference {
+                reference_type: Some(FieldReferenceType::DirectReference(
+                    ReferenceSegment {
+                        reference_type: Some(SegmentReferenceType::StructField(
+                            Box::new(StructField { field, child: None }),
+                        )),
+                    },
+                )),
+                root_type: Some(RootType::RootReference(RootReference {})),
+            }))),
+        }
+    }
+
+    fn df_schema(fields: Vec<Field>) -> DFSchemaRef {
+        Arc::new(DFSchema::try_from(Schema::new(fields)).unwrap())
+    }
+
+    /// The schema a read advertises as its `base_schema`, and that the read produces.
+    fn base_schema() -> DFSchemaRef {
+        df_schema(vec![
+            Field::new("event_id", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+            Field::new("weight", DataType::Int32, true),
+        ])
+    }
+
+    /// A read of `base`, optionally masked to `mask` (indices into `base`) and filtered on the
+    /// `filter_field`'th column of `base`.
+    fn read_of(
+        base: &DFSchemaRef,
+        read_type: ReadType,
+        mask: Option<&[i32]>,
+        filter_field: Option<i32>,
+    ) -> ReadRel {
+        let mut producer = DefaultSubstraitProducer::new(TEST_SESSION_STATE.deref());
+        ReadRel {
+            base_schema: Some(to_substrait_named_struct(&mut producer, base).unwrap()),
+            filter: filter_field.map(|field| Box::new(field_reference_filter(field))),
+            projection: mask.map(projection),
+            read_type: Some(read_type),
+            ..Default::default()
+        }
+    }
+
+    /// A `NamedTable` read type, for the consumer that resolves any name.
+    fn named_table() -> ReadType {
+        ReadType::NamedTable(read_rel::NamedTable {
+            names: vec!["events".to_string()],
+            ..Default::default()
+        })
+    }
+
+    /// A consumer that resolves any named table to an empty table with `base`'s schema.
+    fn named_table_consumer(base: &DFSchemaRef) -> NamedTableConsumer {
+        NamedTableConsumer {
+            provider: Arc::new(EmptyTable::new(Arc::clone(base.inner()))),
+        }
+    }
+
+    #[tokio::test]
+    async fn named_table_read_filter_lands_in_scan_filters() {
+        // A ReadRel.filter over a named table is pushed into TableScan.filters and does not become
+        // a Filter node, which is the shape that round trips back to ReadRel.filter.
+        let base = base_schema();
+        let read = read_of(&base, named_table(), None, Some(2));
+
+        let plan = from_read_rel(&named_table_consumer(&base), &read)
+            .await
+            .unwrap();
+
+        // A single node, so there is no Filter wrapping the scan.
+        assert_snapshot!(plan, @"TableScan: events, unsupported_filters=[events.keep_row]");
+        let LogicalPlan::TableScan(scan) = &plan else {
+            panic!("expected TableScan, got {plan:?}");
+        };
+        assert_eq!(scan.filters.len(), 1);
+        let Expr::Column(column) = &scan.filters[0] else {
+            panic!("expected a column predicate, got {:?}", scan.filters[0]);
+        };
+        assert_eq!(column.flat_name(), "events.keep_row");
+        // No mask, so the scan reads every column.
+        assert_eq!(scan.projection, None);
+    }
+
+    #[tokio::test]
+    async fn named_table_read_projection_lands_in_scan_projection() {
+        // A non-identity mask sets TableScan.projection and narrows projected_schema to match, in
+        // the mask's order, rather than wrapping the scan in a Projection.
+        let base = base_schema();
+        let read = read_of(&base, named_table(), Some(&[3, 1]), None);
+
+        let plan = from_read_rel(&named_table_consumer(&base), &read)
+            .await
+            .unwrap();
+
+        assert_snapshot!(plan, @"TableScan: events projection=[weight, region]");
+        let LogicalPlan::TableScan(scan) = &plan else {
+            panic!("expected TableScan, got {plan:?}");
+        };
+        assert_eq!(scan.projection.as_deref(), Some(&[3, 1][..]));
+        assert_eq!(
+            scan.projected_schema.field_names(),
+            vec!["events.weight".to_string(), "events.region".to_string()]
+        );
+    }
+}
