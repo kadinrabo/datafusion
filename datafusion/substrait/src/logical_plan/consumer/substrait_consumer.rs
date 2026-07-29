@@ -51,9 +51,9 @@ use substrait::proto::{
     FilterRel, JoinRel, ProjectRel, ReadRel, Rel, SetRel, SortRel, r#type,
 };
 
-/// A table source resolved from a Substrait `ExtensionTable` read.
+/// The result of resolving a Substrait `ExtensionTable` read.
 ///
-/// The source's schema must match the read's `base_schema`.
+/// Whatever is resolved must produce the read's `base_schema`.
 #[non_exhaustive]
 pub struct ResolvedExtensionTable {
     pub(crate) kind: ResolvedRead,
@@ -76,6 +76,17 @@ impl ResolvedExtensionTable {
                 table_name: table_name.into(),
                 source,
             },
+        }
+    }
+
+    /// For extension tables that are not a scan of anything, such as a generator producing values.
+    ///
+    /// Prefer [`Self::from_provider`] or [`Self::from_source`] when the payload is scannable: this
+    /// path applies the read's filter and projection as plan nodes instead of pushing them into
+    /// the scan.
+    pub fn from_plan(plan: LogicalPlan) -> Self {
+        Self {
+            kind: ResolvedRead::Plan(plan),
         }
     }
 }
@@ -479,8 +490,9 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
     // The details of extension relations, and how to handle them, are fully up to users to specify.
     // The following methods allow users to customize the consumer behaviour
 
-    /// Returns a table source. The generic read path builds the `TableScan` and applies the
-    /// read's filter and projection.
+    /// Resolves an extension table to either a table source or a whole plan, see
+    /// [`ResolvedExtensionTable`]. Either way the generic read path applies the read's filter and
+    /// projection on top of what is returned.
     async fn consume_extension_table(
         &self,
         table: &proto::read_rel::ExtensionTable,
