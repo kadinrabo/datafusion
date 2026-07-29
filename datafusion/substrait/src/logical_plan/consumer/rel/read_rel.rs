@@ -364,3 +364,196 @@ fn apply_projection(
         _ => plan_err!("DataFrame passed to apply_projection must be a TableScan"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::Extensions;
+    use crate::logical_plan::consumer::utils::tests::{
+        TEST_EXTENSIONS, TEST_SESSION_STATE, test_consumer,
+    };
+    use crate::variation_const::DEFAULT_TYPE_VARIATION_REF;
+    use async_trait::async_trait;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::catalog::TableProvider;
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::FunctionRegistry;
+    use pbjson_types::Any as ProtoAny;
+    use std::ops::Deref;
+    use substrait::proto::expression::field_reference::{
+        ReferenceType as FieldReferenceType, RootReference, RootType,
+    };
+    use substrait::proto::expression::mask_expression::{StructItem, StructSelect};
+    use substrait::proto::expression::reference_segment::{
+        ReferenceType as SegmentReferenceType, StructField,
+    };
+    use substrait::proto::expression::{FieldReference, ReferenceSegment, RexType};
+    use substrait::proto::{NamedStruct, Type, read_rel, r#type};
+
+    /// Resolves every `ExtensionTable` read to an in-memory table with `schema`.
+    struct ExtensionTableConsumer {
+        schema: Arc<Schema>,
+    }
+
+    #[async_trait]
+    impl SubstraitConsumer for ExtensionTableConsumer {
+        async fn resolve_table_ref(
+            &self,
+            _table_ref: &TableReference,
+        ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+            Ok(None)
+        }
+
+        fn get_extensions(&self) -> &Extensions {
+            TEST_EXTENSIONS.deref()
+        }
+
+        fn get_function_registry(&self) -> &impl FunctionRegistry {
+            TEST_SESSION_STATE.deref()
+        }
+
+        async fn consume_extension_table(
+            &self,
+            table: &read_rel::ExtensionTable,
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
+            let detail = table.detail.as_ref().unwrap();
+            assert_eq!(detail.type_url, "type.example/custom");
+
+            let provider =
+                Arc::new(MemTable::try_new(Arc::clone(&self.schema), vec![vec![]])?);
+            Ok(ResolvedExtensionTable::from_provider(
+                TableReference::bare("ext_orders"),
+                provider,
+            ))
+        }
+    }
+
+    fn extension_detail() -> ProtoAny {
+        ProtoAny {
+            type_url: "type.example/custom".to_string(),
+            value: vec![25, 100].into(),
+        }
+    }
+
+    fn bool_schema(names: &[&str]) -> Arc<Schema> {
+        Arc::new(Schema::new(
+            names
+                .iter()
+                .map(|name| Field::new(*name, DataType::Boolean, true))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    /// An `ExtensionTable` read whose `base_schema` mirrors `schema`, so each test declares
+    /// its columns once. Every `bool_schema` field is a nullable boolean.
+    fn extension_table_read(schema: &Schema, detail: Option<ProtoAny>) -> ReadRel {
+        let bool_type = Type {
+            kind: Some(r#type::Kind::Bool(r#type::Boolean {
+                type_variation_reference: DEFAULT_TYPE_VARIATION_REF,
+                nullability: r#type::Nullability::Nullable as i32,
+            })),
+        };
+
+        ReadRel {
+            base_schema: Some(NamedStruct {
+                names: schema.fields().iter().map(|f| f.name().clone()).collect(),
+                r#struct: Some(r#type::Struct {
+                    types: vec![bool_type; schema.fields().len()],
+                    type_variation_reference: DEFAULT_TYPE_VARIATION_REF,
+                    nullability: r#type::Nullability::Required as i32,
+                }),
+            }),
+            read_type: Some(ReadType::ExtensionTable(read_rel::ExtensionTable {
+                detail,
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn projection(fields: &[i32]) -> MaskExpression {
+        MaskExpression {
+            select: Some(StructSelect {
+                struct_items: fields
+                    .iter()
+                    .map(|&field| StructItem { field, child: None })
+                    .collect(),
+            }),
+            maintain_singular_struct: false,
+        }
+    }
+
+    /// A predicate that is just a reference to the boolean field at `field`.
+    fn field_reference_filter(field: i32) -> Expression {
+        Expression {
+            rex_type: Some(RexType::Selection(Box::new(FieldReference {
+                reference_type: Some(FieldReferenceType::DirectReference(
+                    ReferenceSegment {
+                        reference_type: Some(SegmentReferenceType::StructField(
+                            Box::new(StructField { field, child: None }),
+                        )),
+                    },
+                )),
+                root_type: Some(RootType::RootReference(RootReference {})),
+            }))),
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_table_read_applies_filter_and_projection() {
+        // The read keeps [a, b] and filters on c, which the projection drops from the
+        // output, so the filter must be applied before the projection. The predicate stays
+        // in TableScan.filters rather than becoming a Filter node, as for a named table.
+        let schema = bool_schema(&["a", "b", "c"]);
+        let mut read = extension_table_read(&schema, Some(extension_detail()));
+        read.filter = Some(Box::new(field_reference_filter(2)));
+        read.projection = Some(projection(&[0, 1]));
+        let consumer = ExtensionTableConsumer { schema };
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        let LogicalPlan::TableScan(scan) = &plan else {
+            panic!("expected TableScan, got {plan:?}");
+        };
+        assert_eq!(scan.table_name, TableReference::bare("ext_orders"));
+        assert_eq!(scan.projection.as_deref(), Some(&[0, 1][..]));
+        assert_eq!(scan.filters.len(), 1);
+        let Expr::Column(column) = &scan.filters[0] else {
+            panic!("expected a column predicate, got {:?}", scan.filters[0]);
+        };
+        assert_eq!(column.name, "c");
+        assert_eq!(
+            plan.schema().field_names(),
+            vec!["ext_orders.a".to_string(), "ext_orders.b".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_table_read_rejects_schema_mismatch() {
+        // The resolved source is missing a base_schema column, so reconciliation must
+        // reject the read rather than silently mis-projecting.
+        let consumer = ExtensionTableConsumer {
+            schema: bool_schema(&["a"]),
+        };
+        let read =
+            extension_table_read(&bool_schema(&["a", "b"]), Some(extension_detail()));
+
+        let err = from_read_rel(&consumer, &read).await.unwrap_err();
+
+        assert!(err.to_string().contains("No field named b"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn default_consumer_rejects_extension_table_read() {
+        // The default consumer has no handler, so the default hook errors with the type_url.
+        let consumer = test_consumer();
+        let read = extension_table_read(&bool_schema(&["a"]), Some(extension_detail()));
+
+        let err = from_read_rel(&consumer, &read).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Missing handler for ExtensionTable: type.example/custom"),
+            "got: {err}"
+        );
+    }
+}
