@@ -20,7 +20,7 @@ use crate::logical_plan::consumer::from_substrait_literal;
 use crate::logical_plan::consumer::from_substrait_named_struct;
 use crate::logical_plan::consumer::utils::ensure_schema_compatibility;
 use datafusion::common::{
-    DFSchema, DFSchemaRef, TableReference, not_impl_err, plan_err,
+    Column, DFSchema, DFSchemaRef, TableReference, not_impl_err, plan_err,
     substrait_datafusion_err, substrait_err,
 };
 use datafusion::datasource::provider_as_source;
@@ -292,33 +292,35 @@ pub fn apply_masking(
     }
 }
 
-/// This function returns a DataFrame with fields adjusted if necessary in the event that the
-/// Substrait schema is a subset of the DataFusion schema.
+/// Narrows `plan` to the fields of `substrait_schema`, in that order. A `TableScan` takes the mask
+/// directly, which is what round trips back to `ReadRel.projection`; any other plan shape is
+/// wrapped in a `Projection`.
 fn apply_projection(
     plan: LogicalPlan,
     substrait_schema: DFSchema,
 ) -> datafusion::common::Result<LogicalPlan> {
-    let df_schema = plan.schema();
+    let df_schema = plan.schema().to_owned();
 
     if df_schema.logically_equivalent_names_and_types(&substrait_schema) {
         return Ok(plan);
     }
 
-    let df_schema = df_schema.to_owned();
+    let column_indices: Vec<usize> = substrait_schema
+        .strip_qualifiers()
+        .fields()
+        .iter()
+        .map(|substrait_field| {
+            let name = substrait_field.name().as_str();
+            df_schema.index_of_column_by_name(None, name).ok_or_else(|| {
+                substrait_datafusion_err!(
+                    "Field '{name}' of the Substrait schema is not produced by the read"
+                )
+            })
+        })
+        .collect::<datafusion::common::Result<_>>()?;
 
     match plan {
         LogicalPlan::TableScan(mut scan) => {
-            let column_indices: Vec<usize> = substrait_schema
-                .strip_qualifiers()
-                .fields()
-                .iter()
-                .map(|substrait_field| {
-                    Ok(df_schema
-                        .index_of_column_by_name(None, substrait_field.name().as_str())
-                        .unwrap())
-                })
-                .collect::<datafusion::common::Result<_>>()?;
-
             let fields = column_indices
                 .iter()
                 .map(|i| df_schema.qualified_field(*i))
@@ -333,7 +335,14 @@ fn apply_projection(
 
             Ok(LogicalPlan::TableScan(scan))
         }
-        _ => plan_err!("DataFrame passed to apply_projection must be a TableScan"),
+        plan => {
+            let columns = column_indices
+                .iter()
+                .map(|i| Expr::Column(Column::from(df_schema.qualified_field(*i))))
+                .collect::<Vec<_>>();
+
+            LogicalPlanBuilder::from(plan).project(columns)?.build()
+        }
     }
 }
 
