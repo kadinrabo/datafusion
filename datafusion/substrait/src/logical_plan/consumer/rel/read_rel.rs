@@ -41,6 +41,7 @@ pub(crate) enum ResolvedRead {
         table_name: TableReference,
         source: Arc<dyn TableSource>,
     },
+    Plan(LogicalPlan),
 }
 
 /// Where the read's column mask is applied.
@@ -48,6 +49,9 @@ enum Narrowing {
     /// Into the scan the read just built, which has no projection of its own yet, so the mask can
     /// become its `TableScan::projection`. That is what round trips back to `ReadRel.projection`.
     IntoScan,
+    /// Above a plan the read did not build, as a `Projection`. Such a plan may already be
+    /// projected, and `TableScan::projection` indexes the source schema, not the projected one.
+    AbovePlan,
 }
 
 #[expect(deprecated)]
@@ -88,7 +92,9 @@ pub async fn from_read_rel(
         filter: &Option<Box<Expression>>,
     ) -> datafusion::common::Result<LogicalPlan> {
         // A scan absorbs both the filter and the column mask as `TableScan` fields, which is what
-        // round trips back to `ReadRel`.
+        // round trips back to `ReadRel`; an arbitrary plan can absorb neither, so it gets `Filter`
+        // and `Projection` nodes. `ReadRel.filter` is defined against the base schema, so it is
+        // applied before the projection and may reference columns the mask drops.
         let (plan, schema, narrowing) = match resolved {
             ResolvedRead::Source { table_name, source } => {
                 let schema = schema.replace_qualifier(table_name.clone());
@@ -110,8 +116,24 @@ pub async fn from_read_rel(
 
                 (plan, schema, Narrowing::IntoScan)
             }
+            ResolvedRead::Plan(plan) => {
+                let plan = match filter {
+                    Some(f) => {
+                        let filter_expr = consumer.consume_expression(f, &schema).await?;
+                        LogicalPlanBuilder::from(plan)
+                            .filter(filter_expr)?
+                            .build()?
+                    }
+                    None => plan,
+                };
+
+                (plan, schema, Narrowing::AbovePlan)
+            }
         };
 
+        // Reconciliation is by unqualified name, so extra columns and a different column order are
+        // fine, but a resolved plan carrying duplicate names (a join with an `id` on both sides) is
+        // ambiguous and rejected, as is a Substrait `required` field over a nullable column.
         ensure_schema_compatibility(plan.schema(), schema.clone())?;
 
         let schema = apply_masking(schema, projection)?;
@@ -415,9 +437,11 @@ mod tests {
     use async_trait::async_trait;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::TableProvider;
-    use datafusion::common::assert_contains;
+    use datafusion::common::{ScalarValue, assert_contains};
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::execution::FunctionRegistry;
+    use datafusion::logical_expr::lit;
+    use datafusion::prelude::SessionContext;
     use insta::assert_snapshot;
     use pbjson_types::Any as ProtoAny;
     use std::ops::Deref;
@@ -435,6 +459,7 @@ mod tests {
     enum Resolution {
         Source(Arc<dyn TableSource>),
         Provider(Arc<dyn TableProvider>),
+        Plan(LogicalPlan),
     }
 
     /// A consumer whose only job is to resolve extension tables to a fixed [`Resolution`].
@@ -471,6 +496,7 @@ mod tests {
                     "ext_orders",
                     Arc::clone(provider),
                 ),
+                Resolution::Plan(plan) => ResolvedExtensionTable::from_plan(plan.clone()),
             })
         }
     }
@@ -552,6 +578,36 @@ mod tests {
         ReadType::ExtensionTable(read_rel::ExtensionTable { detail })
     }
 
+    /// A generator-shaped plan: values, not a scan of anything.
+    ///
+    /// Built directly rather than through [`LogicalPlanBuilder::values_with_schema`], which names
+    /// the columns `column1..columnN` instead of taking the names from the schema.
+    fn generator(plan_schema: &DFSchemaRef, values: Vec<Vec<Expr>>) -> LogicalPlan {
+        LogicalPlan::Values(Values {
+            schema: Arc::clone(plan_schema),
+            values,
+        })
+    }
+
+    /// Two rows of [`base_schema`], as values distinguishable from each other and from any default.
+    fn base_rows() -> Vec<Vec<ScalarValue>> {
+        vec![
+            vec![41_i64.into(), "emea".into(), true.into(), 7_i32.into()],
+            vec![42_i64.into(), "apac".into(), false.into(), 8_i32.into()],
+        ]
+    }
+
+    /// A generator producing the full [`base_schema`].
+    fn base_generator() -> LogicalPlan {
+        generator(
+            &base_schema(),
+            base_rows()
+                .into_iter()
+                .map(|row| row.into_iter().map(lit).collect())
+                .collect(),
+        )
+    }
+
     #[tokio::test]
     async fn default_consumer_rejects_extension_table_read() {
         // Nothing handles the extension table, so the read is rejected instead of being silently
@@ -605,5 +661,120 @@ mod tests {
             plan,
             @"TableScan: ext_orders projection=[region, event_id], unsupported_filters=[ext_orders.keep_row]"
         );
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_filters_then_projects() {
+        // The mask keeps region and event_id, in that order, while the filter is on keep_row, which
+        // the mask drops. Both have to be honoured: ReadRel.filter is defined against the base
+        // schema, so it is evaluated before the projection narrows it.
+        let base = base_schema();
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(base_generator()),
+        };
+        let read = read_of(&base, extension_table(None), Some(&[1, 0]), Some(2));
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(plan, @r#"
+        Projection: region, event_id
+          Filter: keep_row
+            Values: (Int64(41), Utf8("emea"), Boolean(true), Int32(7)), (Int64(42), Utf8("apac"), Boolean(false), Int32(8))
+        "#);
+        // Output is exactly the masked columns, in the mask's order.
+        assert_eq!(plan.schema().field_names(), vec!["region", "event_id"]);
+
+        // With no mask and no filter there is nothing to apply, so the resolved plan comes back
+        // untouched rather than picking up a redundant Projection.
+        let unaltered = read_of(&base, extension_table(None), None, None);
+
+        let plan = from_read_rel(&consumer, &unaltered).await.unwrap();
+
+        assert!(matches!(plan, LogicalPlan::Values(_)), "{plan}");
+        assert_eq!(
+            plan.schema().field_names(),
+            vec!["event_id", "region", "keep_row", "weight"]
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_masks_above_a_projected_scan() {
+        // A resolved plan can be a scan that is already projected, which is what an optimized
+        // DataFrame hands back. TableScan.projection indexes the source schema, so the mask cannot
+        // be written into it: it names columns of the plan's own schema and goes above the plan.
+        let base = base_schema();
+        let scan = LogicalPlanBuilder::scan(
+            "t",
+            provider_as_source(empty_table(&base)),
+            Some(vec![1, 0]),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(scan),
+        };
+        // The scan produces region then event_id, and the mask keeps only the second of those.
+        let projected = df_schema(vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("event_id", DataType::Int64, true),
+        ]);
+        let read = read_of(&projected, extension_table(None), Some(&[1]), None);
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(plan, @r"
+        Projection: t.event_id
+          TableScan: t projection=[region, event_id]
+        ");
+        assert_eq!(plan.schema().field_names(), vec!["t.event_id"]);
+        // Narrowing the scan in place instead leaves its projection and its projected_schema
+        // describing different columns, which optimize_projections rejects as an internal error.
+        SessionContext::new()
+            .state()
+            .create_physical_plan(&plan)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_incompatible_schema_errors() {
+        // A resolved plan that does not produce the read's base schema is rejected, rather than
+        // projected into a plan that lies about its types or invents a column it does not have.
+        let mistyped = df_schema(vec![
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+            Field::new("weight", DataType::Int32, true),
+        ]);
+        let missing_weight = df_schema(vec![
+            Field::new("event_id", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+        ]);
+        let cases = [
+            (
+                &mistyped,
+                vec![lit("41"), lit("emea"), lit(true), lit(7_i32)],
+                "Field 'event_id' in Substrait schema has a different type (Int64) \
+                 than the corresponding field in the table schema (Utf8)",
+            ),
+            (
+                &missing_weight,
+                vec![lit(41_i64), lit("emea"), lit(true)],
+                "No field named weight.",
+            ),
+        ];
+
+        for (plan_schema, row, expected) in cases {
+            let consumer = ResolvingConsumer {
+                resolution: Resolution::Plan(generator(plan_schema, vec![row])),
+            };
+            let read = read_of(&base_schema(), extension_table(None), Some(&[0]), None);
+
+            let err = from_read_rel(&consumer, &read).await.unwrap_err();
+
+            assert_contains!(err.to_string(), expected);
+        }
     }
 }

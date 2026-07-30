@@ -70,7 +70,7 @@ impl ResolvedExtensionTable {
 
     /// `ReadRel.filter` is handed to the source as `TableScan.filters` and is not otherwise
     /// enforced. Substrait requires the filter to be applied, so the source must honour every
-    /// filter it is given.
+    /// filter it is given; use [`Self::from_plan`] if it cannot.
     pub fn from_source(
         table_name: impl Into<TableReference>,
         source: Arc<dyn TableSource>,
@@ -80,6 +80,17 @@ impl ResolvedExtensionTable {
                 table_name: table_name.into(),
                 source,
             },
+        }
+    }
+
+    /// For extension tables that are not a scan of anything, such as a generator producing values.
+    ///
+    /// Prefer [`Self::from_provider`] or [`Self::from_source`] when the payload is scannable: this
+    /// path applies the read's filter and projection as plan nodes instead of pushing them into
+    /// the scan.
+    pub fn from_plan(plan: LogicalPlan) -> Self {
+        Self {
+            kind: ResolvedRead::Plan(plan),
         }
     }
 }
@@ -483,8 +494,9 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
     // The details of extension relations, and how to handle them, are fully up to users to specify.
     // The following methods allow users to customize the consumer behaviour
 
-    /// Resolves an extension table to a table source, see [`ResolvedExtensionTable`]. The read's
-    /// projection is applied to what is returned, and its filter is pushed into the scan.
+    /// Resolves an extension table to either a table source or a whole plan, see
+    /// [`ResolvedExtensionTable`]. The read's projection is applied to what is returned either way;
+    /// its filter is pushed into the scan for a source, and applied as a `Filter` node for a plan.
     async fn consume_extension_table(
         &self,
         table: &proto::read_rel::ExtensionTable,
