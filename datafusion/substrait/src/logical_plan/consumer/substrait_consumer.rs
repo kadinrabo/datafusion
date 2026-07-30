@@ -16,11 +16,11 @@
 // under the License.
 
 use super::{
-    from_aggregate_rel, from_cast, from_cross_rel, from_exchange_rel, from_fetch_rel,
-    from_field_reference, from_filter_rel, from_if_then, from_join_rel, from_literal,
-    from_nested, from_project_rel, from_read_rel, from_scalar_function, from_set_rel,
-    from_singular_or_list, from_sort_rel, from_subquery, from_substrait_rel,
-    from_substrait_rex, from_window_function,
+    ResolvedRead, from_aggregate_rel, from_cast, from_cross_rel, from_exchange_rel,
+    from_fetch_rel, from_field_reference, from_filter_rel, from_if_then, from_join_rel,
+    from_literal, from_nested, from_project_rel, from_read_rel, from_scalar_function,
+    from_set_rel, from_singular_or_list, from_sort_rel, from_subquery,
+    from_substrait_rel, from_substrait_rex, from_window_function,
 };
 use crate::extensions::Extensions;
 use crate::logical_plan::consumer::{
@@ -33,9 +33,10 @@ use datafusion::common::datatype::FieldExt;
 use datafusion::common::{
     DFSchema, ScalarValue, TableReference, not_impl_err, substrait_err,
 };
+use datafusion::datasource::provider_as_source;
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::expr::LambdaVariable;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan};
+use datafusion::logical_expr::{Expr, Extension, LogicalPlan, TableSource};
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use substrait::proto::expression as substrait_expression;
@@ -49,6 +50,39 @@ use substrait::proto::{
     Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, FetchRel,
     FilterRel, JoinRel, ProjectRel, ReadRel, Rel, SetRel, SortRel, r#type,
 };
+
+/// The result of resolving a Substrait `ExtensionTable` read.
+///
+/// Whatever is resolved must produce the read's `base_schema`.
+#[non_exhaustive]
+pub struct ResolvedExtensionTable {
+    pub(crate) kind: ResolvedRead,
+}
+
+impl ResolvedExtensionTable {
+    /// [`Self::from_source`] with the provider wrapped for you. The same filter contract applies.
+    pub fn from_provider(
+        table_name: impl Into<TableReference>,
+        provider: Arc<dyn TableProvider>,
+    ) -> Self {
+        Self::from_source(table_name, provider_as_source(provider))
+    }
+
+    /// `ReadRel.filter` is handed to the source as `TableScan.filters` and is not otherwise
+    /// enforced. Substrait requires the filter to be applied, so the source must honour every
+    /// filter it is given.
+    pub fn from_source(
+        table_name: impl Into<TableReference>,
+        source: Arc<dyn TableSource>,
+    ) -> Self {
+        Self {
+            kind: ResolvedRead::Source {
+                table_name: table_name.into(),
+                source,
+            },
+        }
+    }
+}
 
 #[async_trait]
 /// This trait is used to consume Substrait plans, converting them into DataFusion Logical Plans.
@@ -448,6 +482,21 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
 
     // The details of extension relations, and how to handle them, are fully up to users to specify.
     // The following methods allow users to customize the consumer behaviour
+
+    /// Resolves an extension table to a table source, see [`ResolvedExtensionTable`]. The read's
+    /// projection is applied to what is returned, and its filter is pushed into the scan.
+    async fn consume_extension_table(
+        &self,
+        table: &proto::read_rel::ExtensionTable,
+    ) -> datafusion::common::Result<ResolvedExtensionTable> {
+        if let Some(detail) = table.detail.as_ref() {
+            return substrait_err!(
+                "Missing handler for ExtensionTable: {}",
+                detail.type_url
+            );
+        }
+        substrait_err!("Missing handler for ExtensionTable")
+    }
 
     async fn consume_extension_leaf(
         &self,

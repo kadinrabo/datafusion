@@ -26,7 +26,7 @@ use datafusion::common::{
 use datafusion::datasource::provider_as_source;
 use datafusion::logical_expr::utils::split_conjunction_owned;
 use datafusion::logical_expr::{
-    EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, Values,
+    EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, TableSource, Values,
 };
 use std::sync::Arc;
 use substrait::proto::expression::MaskExpression;
@@ -34,6 +34,14 @@ use substrait::proto::read_rel::ReadType;
 use substrait::proto::read_rel::local_files::file_or_files::PathType::UriFile;
 use substrait::proto::{Expression, ReadRel};
 use url::Url;
+
+/// What a `ReadRel`'s read type resolves to, before the read's filter and projection are applied.
+pub(crate) enum ResolvedRead {
+    Source {
+        table_name: TableReference,
+        source: Arc<dyn TableSource>,
+    },
+}
 
 #[expect(deprecated)]
 pub async fn from_read_rel(
@@ -47,28 +55,54 @@ pub async fn from_read_rel(
         projection: &Option<MaskExpression>,
         filter: &Option<Box<Expression>>,
     ) -> datafusion::common::Result<LogicalPlan> {
-        let schema = schema.replace_qualifier(table_ref.clone());
-
-        let filters = if let Some(f) = filter {
-            let filter_expr = consumer.consume_expression(f, &schema).await?;
-            split_conjunction_owned(filter_expr)
-        } else {
-            vec![]
+        let provider = match consumer.resolve_table_ref(&table_ref).await? {
+            Some(provider) => provider,
+            None => return plan_err!("No table named '{table_ref}'"),
         };
 
-        let plan = {
-            let provider = match consumer.resolve_table_ref(&table_ref).await? {
-                Some(ref provider) => Arc::clone(provider),
-                _ => return plan_err!("No table named '{table_ref}'"),
-            };
+        read_with_resolved(
+            consumer,
+            ResolvedRead::Source {
+                table_name: table_ref,
+                source: provider_as_source(provider),
+            },
+            schema,
+            projection,
+            filter,
+        )
+        .await
+    }
 
-            LogicalPlanBuilder::scan_with_filters(
-                table_ref,
-                provider_as_source(Arc::clone(&provider)),
-                None,
-                filters,
-            )?
-            .build()?
+    async fn read_with_resolved(
+        consumer: &impl SubstraitConsumer,
+        resolved: ResolvedRead,
+        schema: DFSchema,
+        projection: &Option<MaskExpression>,
+        filter: &Option<Box<Expression>>,
+    ) -> datafusion::common::Result<LogicalPlan> {
+        // A scan absorbs both the filter and the column mask as `TableScan` fields, which is what
+        // round trips back to `ReadRel`.
+        let (plan, schema) = match resolved {
+            ResolvedRead::Source { table_name, source } => {
+                let schema = schema.replace_qualifier(table_name.clone());
+
+                let filters = if let Some(f) = filter {
+                    let filter_expr = consumer.consume_expression(f, &schema).await?;
+                    split_conjunction_owned(filter_expr)
+                } else {
+                    vec![]
+                };
+
+                // A source is expected to apply the filters it is handed, and nothing enforces it:
+                // they reach `TableProvider::scan_with_args` with no `FilterExec` and no
+                // `supports_filters_pushdown` check, so one that drops them returns every row.
+                let plan = LogicalPlanBuilder::scan_with_filters(
+                    table_name, source, None, filters,
+                )?
+                .build()?;
+
+                (plan, schema)
+            }
         };
 
         ensure_schema_compatibility(plan.schema(), schema.clone())?;
@@ -216,6 +250,18 @@ pub async fn from_read_rel(
             )
             .await
         }
+        Some(ReadType::ExtensionTable(ext)) => {
+            let resolved = consumer.consume_extension_table(ext).await?.kind;
+
+            read_with_resolved(
+                consumer,
+                resolved,
+                substrait_schema,
+                &read.projection,
+                &read.filter,
+            )
+            .await
+        }
         _ => {
             not_impl_err!("Unsupported Readtype: {:?}", read.read_type)
         }
@@ -334,5 +380,212 @@ fn apply_projection(
             Ok(LogicalPlan::TableScan(scan))
         }
         _ => plan_err!("DataFrame passed to apply_projection must be a TableScan"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::Extensions;
+    use crate::logical_plan::consumer::ResolvedExtensionTable;
+    use crate::logical_plan::consumer::utils::tests::{
+        TEST_EXTENSIONS, TEST_SESSION_STATE, test_consumer,
+    };
+    use crate::logical_plan::producer::{
+        DefaultSubstraitProducer, to_substrait_named_struct,
+    };
+    use async_trait::async_trait;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::catalog::TableProvider;
+    use datafusion::common::assert_contains;
+    use datafusion::datasource::empty::EmptyTable;
+    use datafusion::execution::FunctionRegistry;
+    use insta::assert_snapshot;
+    use pbjson_types::Any as ProtoAny;
+    use std::ops::Deref;
+    use substrait::proto::expression::field_reference::{
+        ReferenceType as FieldReferenceType, RootReference, RootType,
+    };
+    use substrait::proto::expression::mask_expression::{StructItem, StructSelect};
+    use substrait::proto::expression::reference_segment::{
+        ReferenceType as SegmentReferenceType, StructField,
+    };
+    use substrait::proto::expression::{FieldReference, ReferenceSegment, RexType};
+    use substrait::proto::read_rel;
+
+    /// What [`ResolvingConsumer`] resolves every `ExtensionTable` read to, whatever the detail says.
+    enum Resolution {
+        Source(Arc<dyn TableSource>),
+        Provider(Arc<dyn TableProvider>),
+    }
+
+    /// A consumer whose only job is to resolve extension tables to a fixed [`Resolution`].
+    struct ResolvingConsumer {
+        resolution: Resolution,
+    }
+
+    #[async_trait]
+    impl SubstraitConsumer for ResolvingConsumer {
+        async fn resolve_table_ref(
+            &self,
+            _table_ref: &TableReference,
+        ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+            Ok(None)
+        }
+
+        fn get_extensions(&self) -> &Extensions {
+            TEST_EXTENSIONS.deref()
+        }
+
+        fn get_function_registry(&self) -> &impl FunctionRegistry {
+            TEST_SESSION_STATE.deref()
+        }
+
+        async fn consume_extension_table(
+            &self,
+            _table: &read_rel::ExtensionTable,
+        ) -> datafusion::common::Result<ResolvedExtensionTable> {
+            Ok(match &self.resolution {
+                Resolution::Source(source) => {
+                    ResolvedExtensionTable::from_source("events", Arc::clone(source))
+                }
+                Resolution::Provider(provider) => ResolvedExtensionTable::from_provider(
+                    "ext_orders",
+                    Arc::clone(provider),
+                ),
+            })
+        }
+    }
+
+    fn extension_detail() -> ProtoAny {
+        ProtoAny {
+            type_url: "type.example/custom".to_string(),
+            value: vec![25, 100].into(),
+        }
+    }
+
+    fn projection(fields: &[i32]) -> MaskExpression {
+        MaskExpression {
+            select: Some(StructSelect {
+                struct_items: fields
+                    .iter()
+                    .map(|&field| StructItem { field, child: None })
+                    .collect(),
+            }),
+            maintain_singular_struct: false,
+        }
+    }
+
+    /// A predicate that is just a reference to the boolean field at `field`.
+    fn field_reference_filter(field: i32) -> Expression {
+        Expression {
+            rex_type: Some(RexType::Selection(Box::new(FieldReference {
+                reference_type: Some(FieldReferenceType::DirectReference(
+                    ReferenceSegment {
+                        reference_type: Some(SegmentReferenceType::StructField(
+                            Box::new(StructField { field, child: None }),
+                        )),
+                    },
+                )),
+                root_type: Some(RootType::RootReference(RootReference {})),
+            }))),
+        }
+    }
+
+    fn df_schema(fields: Vec<Field>) -> DFSchemaRef {
+        Arc::new(DFSchema::try_from(Schema::new(fields)).unwrap())
+    }
+
+    /// The schema a read advertises as its `base_schema`, and that the read produces.
+    fn base_schema() -> DFSchemaRef {
+        df_schema(vec![
+            Field::new("event_id", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("keep_row", DataType::Boolean, true),
+            Field::new("weight", DataType::Int32, true),
+        ])
+    }
+
+    /// A table with `base`'s schema and no rows, so a read of it is all shape and no data.
+    fn empty_table(base: &DFSchemaRef) -> Arc<EmptyTable> {
+        Arc::new(EmptyTable::new(Arc::clone(base.inner())))
+    }
+
+    /// A read of `base`, optionally masked to `mask` (indices into `base`) and filtered on the
+    /// `filter_field`'th column of `base`.
+    fn read_of(
+        base: &DFSchemaRef,
+        read_type: ReadType,
+        mask: Option<&[i32]>,
+        filter_field: Option<i32>,
+    ) -> ReadRel {
+        let mut producer = DefaultSubstraitProducer::new(TEST_SESSION_STATE.deref());
+        ReadRel {
+            base_schema: Some(to_substrait_named_struct(&mut producer, base).unwrap()),
+            filter: filter_field.map(|field| Box::new(field_reference_filter(field))),
+            projection: mask.map(projection),
+            read_type: Some(read_type),
+            ..Default::default()
+        }
+    }
+
+    /// An `ExtensionTable` read type carrying `detail`.
+    fn extension_table(detail: Option<ProtoAny>) -> ReadType {
+        ReadType::ExtensionTable(read_rel::ExtensionTable { detail })
+    }
+
+    #[tokio::test]
+    async fn default_consumer_rejects_extension_table_read() {
+        // Nothing handles the extension table, so the read is rejected instead of being silently
+        // accepted, and the detail's type_url is threaded from the proto through to the message.
+        let base = base_schema();
+
+        let detailed =
+            read_of(&base, extension_table(Some(extension_detail())), None, None);
+        let err = from_read_rel(&test_consumer(), &detailed)
+            .await
+            .unwrap_err();
+
+        assert_contains!(
+            err.to_string(),
+            "Missing handler for ExtensionTable: type.example/custom"
+        );
+
+        let bare = read_of(&base, extension_table(None), None, None);
+        let err = from_read_rel(&test_consumer(), &bare).await.unwrap_err();
+
+        assert_eq!(
+            err.strip_backtrace(),
+            "Substrait error: Missing handler for ExtensionTable"
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_table_source_pushes_into_scan() {
+        // An extension table that resolves to a source reads like a named table: the filter and the
+        // mask land in the TableScan rather than becoming plan nodes. from_provider is from_source
+        // with the wrapping done for you, so the two differ only in the name they resolve to.
+        let base = base_schema();
+        let read = read_of(&base, extension_table(None), Some(&[1, 0]), Some(2));
+
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Source(provider_as_source(empty_table(&base))),
+        };
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(
+            plan,
+            @"TableScan: events projection=[region, event_id], unsupported_filters=[events.keep_row]"
+        );
+
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Provider(empty_table(&base)),
+        };
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(
+            plan,
+            @"TableScan: ext_orders projection=[region, event_id], unsupported_filters=[ext_orders.keep_row]"
+        );
     }
 }
