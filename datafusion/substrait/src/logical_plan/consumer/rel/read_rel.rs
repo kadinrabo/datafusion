@@ -433,9 +433,11 @@ fn apply_projection(
 mod tests {
     use super::*;
     use crate::extensions::Extensions;
-    use crate::logical_plan::consumer::ResolvedExtensionTable;
     use crate::logical_plan::consumer::utils::tests::{
         TEST_EXTENSIONS, TEST_SESSION_STATE, test_consumer,
+    };
+    use crate::logical_plan::consumer::{
+        DefaultSubstraitConsumer, ResolvedExtensionTable,
     };
     use crate::logical_plan::producer::{
         DefaultSubstraitProducer, to_substrait_literal, to_substrait_named_struct,
@@ -445,7 +447,7 @@ mod tests {
     use datafusion::catalog::TableProvider;
     use datafusion::common::{ScalarValue, assert_contains};
     use datafusion::datasource::empty::EmptyTable;
-    use datafusion::execution::FunctionRegistry;
+    use datafusion::execution::{FunctionRegistry, SessionState};
     use datafusion::logical_expr::lit;
     use datafusion::prelude::SessionContext;
     use insta::assert_snapshot;
@@ -631,6 +633,21 @@ mod tests {
                 .collect(),
             expressions: vec![],
         })
+    }
+
+    /// A `NamedTable` read type for `events`, the table [`events_session`] registers.
+    fn named_table() -> ReadType {
+        ReadType::NamedTable(read_rel::NamedTable {
+            names: vec!["events".to_string()],
+            ..Default::default()
+        })
+    }
+
+    /// A session with `events` registered, so the default consumer resolves a read of it.
+    fn events_session(base: &DFSchemaRef) -> SessionState {
+        let ctx = SessionContext::new();
+        ctx.register_table("events", empty_table(base)).unwrap();
+        ctx.state()
     }
 
     #[tokio::test]
@@ -845,5 +862,36 @@ mod tests {
                 schema: Arc::new(DFSchema::empty()),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn named_table_read_filter_lands_in_scan_filters() {
+        // A ReadRel.filter over a named table is pushed into TableScan.filters and does not become
+        // a Filter node, which is the shape that round trips back to ReadRel.filter. The snapshot
+        // is the assertion: one line means nothing wraps the scan, unsupported_filters is the
+        // predicate the scan carries, and no projection= means it still reads every column.
+        let base = base_schema();
+        let state = events_session(&base);
+        let consumer = DefaultSubstraitConsumer::new(TEST_EXTENSIONS.deref(), &state);
+        let read = read_of(&base, named_table(), None, Some(2));
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(plan, @"TableScan: events, unsupported_filters=[events.keep_row]");
+    }
+
+    #[tokio::test]
+    async fn named_table_read_projection_lands_in_scan_projection() {
+        // A non-identity mask sets TableScan.projection and narrows projected_schema to match, in
+        // the mask's order, rather than wrapping the scan in a Projection. Again the snapshot is
+        // the assertion: it names the projected columns, in order, on the scan itself.
+        let base = base_schema();
+        let state = events_session(&base);
+        let consumer = DefaultSubstraitConsumer::new(TEST_EXTENSIONS.deref(), &state);
+        let read = read_of(&base, named_table(), Some(&[3, 1]), None);
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(plan, @"TableScan: events projection=[weight, region]");
     }
 }
