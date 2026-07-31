@@ -28,11 +28,18 @@ pub fn to_substrait_plan(
     plan: &LogicalPlan,
     state: &SessionState,
 ) -> datafusion::common::Result<Box<Plan>> {
+    to_substrait_plan_with_producer(DefaultSubstraitProducer::new(state), plan)
+}
+
+/// Convert DataFusion LogicalPlan to Substrait Plan using the given producer, which is consumed
+pub fn to_substrait_plan_with_producer(
+    mut producer: impl SubstraitProducer,
+    plan: &LogicalPlan,
+) -> datafusion::common::Result<Box<Plan>> {
     // Parse relation nodes
     // Generate PlanRel(s)
     // Note: Only 1 relation tree is currently supported
 
-    let mut producer: DefaultSubstraitProducer = DefaultSubstraitProducer::new(state);
     let plan_rels = vec![PlanRel {
         rel_type: Some(plan_rel::RelType::Root(RelRoot {
             input: Some(*producer.handle_plan(plan)?),

@@ -27,7 +27,7 @@ use substrait::proto::expression::MaskExpression;
 use substrait::proto::expression::literal::Struct as LiteralStruct;
 use substrait::proto::expression::mask_expression::{StructItem, StructSelect};
 use substrait::proto::expression::nested::Struct as NestedStruct;
-use substrait::proto::read_rel::{NamedTable, ReadType, VirtualTable};
+use substrait::proto::read_rel::{ExtensionTable, NamedTable, ReadType, VirtualTable};
 use substrait::proto::rel::RelType;
 use substrait::proto::{ReadRel, Rel};
 
@@ -97,6 +97,24 @@ pub fn from_table_scan(
     producer: &mut impl SubstraitProducer,
     scan: &TableScan,
 ) -> datafusion::common::Result<Box<Rel>> {
+    let read_type = match producer.produce_extension_table(scan)? {
+        Some(detail) => ReadType::ExtensionTable(ExtensionTable {
+            detail: Some(detail),
+        }),
+        None => ReadType::NamedTable(NamedTable {
+            names: scan.table_name.to_vec(),
+            advanced_extension: None,
+        }),
+    };
+    from_table_scan_with_read_type(producer, scan, read_type)
+}
+
+/// Builds the `ReadRel` for `scan` with a caller-chosen read type.
+pub fn from_table_scan_with_read_type(
+    producer: &mut impl SubstraitProducer,
+    scan: &TableScan,
+    read_type: ReadType,
+) -> datafusion::common::Result<Box<Rel>> {
     let projection = scan.projection.as_ref().map(|p| {
         p.iter()
             .map(|i| StructItem {
@@ -139,10 +157,7 @@ pub fn from_table_scan(
             best_effort_filter: None,
             projection,
             advanced_extension: None,
-            read_type: Some(ReadType::NamedTable(NamedTable {
-                names: scan.table_name.to_vec(),
-                advanced_extension: None,
-            })),
+            read_type: Some(read_type),
         }))),
     }))
 }

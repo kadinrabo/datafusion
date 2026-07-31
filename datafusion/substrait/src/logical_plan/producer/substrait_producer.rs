@@ -457,6 +457,30 @@ pub trait SubstraitProducer: Send + Sync + Sized {
         from_lambda_variable(self, lambda_variable, schema)
     }
 
+    // User-Defined Functionality
+
+    // The details of extension tables, and how to encode them, are fully up to users to specify.
+    // The following method allows users to customize the producer behaviour
+
+    /// Encodes `scan` as the detail of an `ExtensionTable` read, for a table that a `NamedTable`
+    /// read cannot describe. `None`, the default, emits `NamedTable`.
+    ///
+    /// The detail must carry whatever
+    /// [`consume_extension_table`](crate::logical_plan::consumer::SubstraitConsumer::consume_extension_table)
+    /// needs to resolve the table, which for a consumer resolving to a source or a provider means
+    /// `scan.table_name`, since the emitted `Rel` does not carry it otherwise. The library sets
+    /// `base_schema`, `projection`, and `filter` for both read types.
+    ///
+    /// A scan this hook means to claim but does not recognise emits `NamedTable`, and a consumer may
+    /// resolve that to a different table that happens to share the name. Nothing can catch it:
+    /// "meant to claim" is not observable from a [`TableScan`].
+    fn produce_extension_table(
+        &mut self,
+        _scan: &TableScan,
+    ) -> datafusion::common::Result<Option<ProtoAny>> {
+        Ok(None)
+    }
+
     // Lambda related methods
 
     /// Push the given `lambda_parameters` into this producer so they can be referenced by lambda variables
