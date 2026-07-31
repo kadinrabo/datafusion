@@ -381,13 +381,19 @@ fn apply_projection(
     narrowing: Narrowing,
 ) -> datafusion::common::Result<LogicalPlan> {
     let df_schema = plan.schema().to_owned();
+    // Names and types decide whether the read already produces the Substrait schema; qualifiers do
+    // not. `substrait_schema` is qualified for a source read only, while the plan behind a resolved
+    // read is usually qualified, and the narrowing below matches on unqualified names either way.
+    let substrait_schema = substrait_schema.strip_qualifiers();
 
-    if df_schema.logically_equivalent_names_and_types(&substrait_schema) {
+    if DFSchema::clone(&df_schema)
+        .strip_qualifiers()
+        .logically_equivalent_names_and_types(&substrait_schema)
+    {
         return Ok(plan);
     }
 
     let column_indices: Vec<usize> = substrait_schema
-        .strip_qualifiers()
         .fields()
         .iter()
         .map(|substrait_field| {
@@ -737,6 +743,27 @@ mod tests {
             plan.schema().field_names(),
             vec!["event_id", "region", "keep_row", "weight"]
         );
+    }
+
+    #[tokio::test]
+    async fn extension_table_plan_with_qualified_schema_is_unchanged() {
+        // A resolved plan usually has a qualified schema, a scan being the plain case, while the
+        // read's base schema is unqualified. With nothing to apply that plan has to come back as it
+        // was: qualifiers are not a reason to wrap it in a Projection of all of its own columns.
+        let base = base_schema();
+        let scan =
+            LogicalPlanBuilder::scan("t", provider_as_source(empty_table(&base)), None)
+                .unwrap()
+                .build()
+                .unwrap();
+        let consumer = ResolvingConsumer {
+            resolution: Resolution::Plan(scan),
+        };
+        let read = read_of(&base, extension_table(None), None, None);
+
+        let plan = from_read_rel(&consumer, &read).await.unwrap();
+
+        assert_snapshot!(plan, @"TableScan: t");
     }
 
     #[tokio::test]
