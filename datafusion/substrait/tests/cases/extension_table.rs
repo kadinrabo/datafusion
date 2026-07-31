@@ -24,10 +24,11 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::cast::as_string_array;
 use datafusion::common::{Result, TableReference};
-use datafusion::datasource::{DefaultTableSource, MemTable};
+use datafusion::datasource::{DefaultTableSource, MemTable, provider_as_source};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::{
-    Expr, LogicalPlan, TableProviderFilterPushDown, TableScan, TableType,
+    Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableScan,
+    TableType,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionContext};
@@ -55,6 +56,10 @@ const CUSTOM_TYPE_NAME: &str = "u!custom_table";
 /// Reads `a` and `b` out of `[a, b, c]` and outputs only `b`, so the read's projection mask is
 /// a strict subset of the table schema and its filter is on a column that is not output.
 const CUSTOM_TABLE_QUERY: &str = "SELECT b FROM custom WHERE a > 1";
+
+/// No `WHERE` clause, so the read carries no filter and whatever a consumer resolves it to reaches
+/// the projection step unwrapped.
+const CUSTOM_TABLE_UNFILTERED_QUERY: &str = "SELECT b FROM custom";
 
 /// A provider only [`CustomProducer`] knows how to encode. Delegates to an inner `MemTable` so
 /// the round-tripped plan can actually execute.
@@ -162,10 +167,18 @@ impl SubstraitProducer for CustomProducer {
     }
 }
 
-/// Resolves every `ExtensionTable` read to `table`, and nothing else at all.
+/// What [`CustomConsumer`] resolves an `ExtensionTable` read to.
+enum Resolution {
+    /// The provider itself, which the read narrows by pushing the mask into the scan it builds.
+    Provider(Arc<dyn TableProvider>),
+    /// A plan the read did not build, which is narrowed by a `Projection` on top instead.
+    Plan(LogicalPlan),
+}
+
+/// Resolves every `ExtensionTable` read to `resolution`, and nothing else at all.
 struct CustomConsumer<'a> {
     inner: DefaultSubstraitConsumer<'a>,
-    table: Arc<dyn TableProvider>,
+    resolution: Resolution,
 }
 
 #[async_trait]
@@ -194,11 +207,13 @@ impl SubstraitConsumer for CustomConsumer<'_> {
         let detail = table.detail.as_ref().unwrap();
         assert_eq!(detail.type_url, CUSTOM_TABLE_TYPE_URL);
 
-        let table_name = String::from_utf8(detail.value.to_vec()).unwrap();
-        Ok(ResolvedExtensionTable::from_provider(
-            table_name,
-            Arc::clone(&self.table),
-        ))
+        Ok(match &self.resolution {
+            Resolution::Provider(provider) => {
+                let table_name = String::from_utf8(detail.value.to_vec()).unwrap();
+                ResolvedExtensionTable::from_provider(table_name, Arc::clone(provider))
+            }
+            Resolution::Plan(plan) => ResolvedExtensionTable::from_plan(plan.clone()),
+        })
     }
 }
 
@@ -237,12 +252,12 @@ fn custom_table_ctx() -> Result<(SessionContext, Arc<dyn TableProvider>)> {
 async fn consume(
     proto: &Plan,
     state: &SessionState,
-    table: Arc<dyn TableProvider>,
+    resolution: Resolution,
 ) -> Result<LogicalPlan> {
     let extensions = Extensions::try_from(&proto.extensions)?;
     let consumer = CustomConsumer {
         inner: DefaultSubstraitConsumer::new(&extensions, state),
-        table,
+        resolution,
     };
     from_substrait_plan_with_consumer(&consumer, proto).await
 }
@@ -285,7 +300,7 @@ async fn roundtrip_extension_table() -> Result<()> {
         CustomProducer::new(HookBehavior::EncodeName),
         &plan,
     )?;
-    let roundtrip = consume(&proto, &ctx.state(), table).await?;
+    let roundtrip = consume(&proto, &ctx.state(), Resolution::Provider(table)).await?;
     let roundtrip = ctx.state().optimize(&roundtrip)?;
 
     assert_eq!(plan.to_string(), roundtrip.to_string());
@@ -293,6 +308,47 @@ async fn roundtrip_extension_table() -> Result<()> {
 
     let batches = DataFrame::new(ctx.state(), roundtrip).collect().await?;
     assert_eq!(output_column(&batches), ["two", "three"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_extension_table_resolved_to_a_plan() -> Result<()> {
+    // The consumer resolves the read to a plan that is itself an already-projected scan, which is
+    // the shape an implementor resolving to an optimized DataFrame plan hands back. The read's
+    // mask names columns of that plan's schema, while `TableScan::projection` indexes the source
+    // schema, so the mask has to be applied above the plan. The query has no WHERE clause on
+    // purpose: a filter would leave a `Filter` between the read and the scan, and any shape other
+    // than a bare scan is narrowed from above regardless of where the read got it.
+    let (ctx, table) = custom_table_ctx()?;
+    let plan = ctx
+        .sql(CUSTOM_TABLE_UNFILTERED_QUERY)
+        .await?
+        .into_optimized_plan()?;
+
+    let proto = to_substrait_plan_with_producer(
+        CustomProducer::new(HookBehavior::EncodeName),
+        &plan,
+    )?;
+
+    // Outputs c, a, b from a source ordered a, b, c, so an index into this plan's schema is not an
+    // index into its source: `b` sits at 2 here and at 1 in the source.
+    let projected = LogicalPlanBuilder::scan(
+        "custom",
+        provider_as_source(Arc::clone(&table)),
+        Some(vec![2, 0, 1]),
+    )?
+    .build()?;
+    let roundtrip = consume(&proto, &ctx.state(), Resolution::Plan(projected)).await?;
+
+    // The plan strings differ from the original, since the resolved scan reads all three columns
+    // and the mask becomes a Projection, but the read still produces the query's output.
+    assert_eq!(roundtrip.schema().field_names(), ["custom.b"]);
+    // Narrowing the scan in place instead would leave its projection and its projected_schema
+    // describing different columns, which the physical planner rejects.
+    ctx.state().create_physical_plan(&roundtrip).await?;
+
+    let batches = DataFrame::new(ctx.state(), roundtrip).collect().await?;
+    assert_eq!(output_column(&batches), ["one", "two", "three"]);
     Ok(())
 }
 
