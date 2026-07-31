@@ -88,6 +88,10 @@ impl ResolvedExtensionTable {
     /// Prefer [`Self::from_provider`] or [`Self::from_source`] when the payload is scannable: this
     /// path applies the read's filter and projection as plan nodes instead of pushing them into
     /// the scan.
+    ///
+    /// A plan also does not round trip back to an `ExtensionTable` read, since the detail bytes are
+    /// dropped and those plan nodes are generic; the scan the other two build carries a name and a
+    /// source that a producer can recognise.
     pub fn from_plan(plan: LogicalPlan) -> Self {
         Self {
             kind: ResolvedRead::Plan(plan),
